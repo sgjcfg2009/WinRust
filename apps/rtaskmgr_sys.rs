@@ -26,6 +26,7 @@ unsafe fn from_wide(p: *const u16) -> String {
     }
 }
 
+#[derive(Clone)]
 pub struct Svc {
     pub name: String,
     pub display: String,

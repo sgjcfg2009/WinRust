@@ -26,6 +26,14 @@ pub struct Perf {
     cpu_perf: Option<Counter>,
     buf: Vec<u64>,
     name_buf: String,
+    by_type: HashMap<String, f64>,
+    by_pid_type: HashMap<(u32, String), f64>,
+    per_type: HashMap<((u32, i32), String), f64>,
+    rd: HashMap<String, f64>,
+    wr: HashMap<String, f64>,
+    lat: HashMap<String, f64>,
+    tx: HashMap<String, f64>,
+    bw: HashMap<String, f64>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -112,6 +120,14 @@ impl Perf {
                 cpu_perf: add(r"\Processor Information(_Total)\% Processor Performance"),
                 buf: Vec::new(),
                 name_buf: String::new(),
+                by_type: HashMap::new(),
+                by_pid_type: HashMap::new(),
+                per_type: HashMap::new(),
+                rd: HashMap::new(),
+                wr: HashMap::new(),
+                lat: HashMap::new(),
+                tx: HashMap::new(),
+                bw: HashMap::new(),
             };
             PdhCollectQueryData(query);
             Some(p)
@@ -171,7 +187,12 @@ impl Perf {
             cpu_perf: Self::value(&self.cpu_perf) as f32,
             ..Default::default()
         };
-        let (mut by_type, mut by_pid_type, mut per_type): (HashMap<String, f64>, HashMap<(u32, String), f64>, HashMap<((u32, i32), String), f64>) = Default::default();
+        let by_type = &mut self.by_type;
+        let by_pid_type = &mut self.by_pid_type;
+        let per_type = &mut self.per_type;
+        by_type.clear();
+        by_pid_type.clear();
+        per_type.clear();
         Self::for_each_array(&self.gpu_eng, &mut self.buf, &mut self.name_buf, |name, v| {
             let pid = name.strip_prefix("pid_").and_then(|r| r.split('_').next()).and_then(|p| p.parse::<u32>().ok());
             let ty = name.rsplit("engtype_").next().unwrap_or("");
@@ -181,14 +202,22 @@ impl Perf {
                 by_type.insert(ty.to_string(), v);
             }
             if let Some(pid) = pid {
-                *by_pid_type.entry((pid, ty.to_string())).or_default() += v;
+                if let Some(cur) = by_pid_type.iter_mut().find(|((p, t), _)| *p == pid && t == ty) {
+                    *cur.1 += v;
+                } else {
+                    by_pid_type.insert((pid, ty.to_string()), v);
+                }
             }
             if let Some(l) = parse_luid(name) {
-                *per_type.entry((l, ty.to_string())).or_default() += v;
+                if let Some(cur) = per_type.iter_mut().find(|((lu, t), _)| *lu == l && t == ty) {
+                    *cur.1 += v;
+                } else {
+                    per_type.insert((l, ty.to_string()), v);
+                }
             }
         });
         s.gpu_total = by_type.values().cloned().fold(0.0, f64::max).min(100.0) as f32;
-        for ((pid, _), v) in by_pid_type {
+        for (&(pid, _), &v) in by_pid_type.iter() {
             let e = s.gpu_by_pid.entry(pid).or_insert(0.0);
             *e = e.max(v.min(100.0) as f32);
         }
@@ -205,13 +234,16 @@ impl Perf {
             }
         });
 
-        for ((l, ty), v) in per_type {
+        for ((l, ty), v) in per_type.drain() {
             let g = s.gpus.entry(l).or_default();
             g.types.insert(ty, v.min(100.0) as f32);
             g.total = g.total.max(v.min(100.0) as f32);
         }
 
-        let (mut rd, mut wr, mut lat): (HashMap<String, f64>, HashMap<String, f64>, HashMap<String, f64>) = Default::default();
+        let (rd, wr, lat) = (&mut self.rd, &mut self.wr, &mut self.lat);
+        rd.clear();
+        wr.clear();
+        lat.clear();
         Self::for_each_array(&self.disk_read_a, &mut self.buf, &mut self.name_buf, |name, v| {
             rd.insert(name.to_string(), v);
         });
@@ -243,7 +275,9 @@ impl Perf {
         s.mem_standby = (Self::value(&self.mem_sb_res) + Self::value(&self.mem_sb_norm) + Self::value(&self.mem_sb_core)) as u64;
         s.mem_free = Self::value(&self.mem_free) as u64;
 
-        let (mut tx, mut bw): (HashMap<String, f64>, HashMap<String, f64>) = Default::default();
+        let (tx, bw) = (&mut self.tx, &mut self.bw);
+        tx.clear();
+        bw.clear();
         Self::for_each_array(&self.net_tx, &mut self.buf, &mut self.name_buf, |name, v| {
             tx.insert(name.to_string(), v);
         });
@@ -251,8 +285,11 @@ impl Perf {
             bw.insert(name.to_string(), v);
         });
         let bad = |n: &str| {
-            let l = n.to_lowercase();
-            l.contains("loopback") || l.contains("isatap") || l.contains("teredo") || l.contains("pseudo") || l.contains("6to4")
+            winrust_common::contains_ascii_ci(n, "loopback")
+                || winrust_common::contains_ascii_ci(n, "isatap")
+                || winrust_common::contains_ascii_ci(n, "teredo")
+                || winrust_common::contains_ascii_ci(n, "pseudo")
+                || winrust_common::contains_ascii_ci(n, "6to4")
         };
         let mut best: Option<NetIf> = None;
         Self::for_each_array(&self.net_rx, &mut self.buf, &mut self.name_buf, |name, r| {

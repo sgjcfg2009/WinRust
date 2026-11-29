@@ -10,9 +10,18 @@ static HOOK: AtomicIsize = AtomicIsize::new(0);
 static HELD: AtomicU32 = AtomicU32::new(0);
 static TOPBAR: [u16; 7] = [b't' as u16, b'o' as u16, b'p' as u16, b'b' as u16, b'a' as u16, b'r' as u16, 0];
 
+const WINRUST_KEY_TAG: usize = 0x5752_5354;
+
 enum Work {
     Action(fn()),
     Desk(usize),
+}
+
+static BAR_UP_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn refresh_bar_cache() {
+    let up = unsafe { !FindWindowW(TOPBAR.as_ptr(), std::ptr::null()).is_null() };
+    BAR_UP_CACHE.store(up, Relaxed);
 }
 
 fn worker() -> &'static Sender<Work> {
@@ -20,7 +29,10 @@ fn worker() -> &'static Sender<Work> {
     TX.get_or_init(|| {
         let (tx, rx) = channel::<Work>();
         std::thread::spawn(move || {
+            refresh_bar_cache();
             while let Ok(w) = rx.recv() {
+                send(&[tap(0xE8, false), tap(0xE8, true)]);
+                refresh_bar_cache();
                 match w {
                     Work::Action(f) => f(),
                     Work::Desk(id) => go(if id == usize::MAX { PREV.load(Relaxed) } else { id }),
@@ -75,7 +87,7 @@ fn index_in(ids: &[u8], cur: &[u8]) -> Option<(usize, usize)> {
 fn tap(vk: u16, up: bool) -> INPUT {
     let mut i: INPUT = unsafe { std::mem::zeroed() };
     i.r#type = INPUT_KEYBOARD;
-    i.Anonymous.ki = KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 };
+    i.Anonymous.ki = KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: WINRUST_KEY_TAG };
     i
 }
 
@@ -121,6 +133,9 @@ fn go(target: usize) {
 unsafe extern "system" fn hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if n >= 0 {
         let k = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
+        if k.dwExtraInfo == WINRUST_KEY_TAG {
+            return unsafe { CallNextHookEx(HOOK.load(Acquire) as _, n, w, l) };
+        }
         let is_action = matches!(k.vkCode, 0x44 | 0x45 | 0x49);
         let is_desk = matches!(k.vkCode, 0x31..=0x33 | 0xC0);
         if is_action || is_desk {
@@ -128,25 +143,22 @@ unsafe extern "system" fn hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 HELD.store(0, Relaxed);
             }
             let win = unsafe { (GetAsyncKeyState(VK_LWIN as i32) | GetAsyncKeyState(VK_RWIN as i32)) as u16 & 0x8000 != 0 };
-            if win {
-                if let (Some(act), true) = (win_action(k.vkCode), k.flags & LLKHF_INJECTED == 0) {
+            if win && k.flags & LLKHF_INJECTED == 0 {
+                if let Some(act) = win_action(k.vkCode) {
                     if w == WM_KEYDOWN as usize && HELD.swap(k.vkCode, Relaxed) != k.vkCode {
-                        send(&[tap(0xE8, false), tap(0xE8, true)]);
                         let _ = worker().send(Work::Action(act));
                     }
                     return 1;
                 }
-                if is_desk && k.flags & LLKHF_INJECTED == 0 {
+                if is_desk {
                     let id = if k.vkCode == 0xC0 {
                         Some(usize::MAX)
                     } else {
                         let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000 != 0 };
-                        let bar = if ctrl { false } else { unsafe { !FindWindowW(TOPBAR.as_ptr(), std::ptr::null()).is_null() } };
-                        (!bar || ctrl).then(|| k.vkCode as usize - 0x31)
+                        (!BAR_UP_CACHE.load(Relaxed) || ctrl).then(|| k.vkCode as usize - 0x31)
                     };
                     if let Some(id) = id {
                         if w == WM_KEYDOWN as usize {
-                            send(&[tap(0xE8, false), tap(0xE8, true)]);
                             let _ = worker().send(Work::Desk(id));
                         }
                         return 1;
@@ -159,6 +171,13 @@ unsafe extern "system" fn hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 pub fn run() -> i32 {
+    let _ = worker();
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+        );
+    }
     let h = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), GetModuleHandleW(std::ptr::null()), 0) };
     if h.is_null() { eprintln!("hook failed"); return 1 }
     HOOK.store(h as isize, Release);

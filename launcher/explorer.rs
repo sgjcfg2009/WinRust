@@ -15,13 +15,15 @@ pub(crate) fn rx_dir() -> PathBuf {
 pub(crate) const RX_STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rust-explorer";
 pub(crate) const WINLOGON_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
 pub(crate) const RX_SWITCH: &str = r"HKCU\Software\rs-shell";
-pub(crate) const RX_FOLDERS: [&str; 6] = [
-    r"HKCU\Software\Classes\Directory\shell\open",
-    r"HKCU\Software\Classes\Directory\shell\explore",
-    r"HKCU\Software\Classes\Folder\shell\open",
-    r"HKCU\Software\Classes\Folder\shell\explore",
-    r"HKCU\Software\Classes\Drive\shell\open",
-    r"HKCU\Software\Classes\Drive\shell\explore",
+pub(crate) const RX_FOLDERS: [(usize, &str); 4] = [
+    (0, r"HKCU\Software\Classes\Directory\shell\open"),
+    (1, r"HKCU\Software\Classes\Directory\shell\explore"),
+    (4, r"HKCU\Software\Classes\Drive\shell\open"),
+    (5, r"HKCU\Software\Classes\Drive\shell\explore"),
+];
+const RX_LEGACY_FOLDERS: [(usize, &str); 2] = [
+    (2, r"HKCU\Software\Classes\Folder\shell\open"),
+    (3, r"HKCU\Software\Classes\Folder\shell\explore"),
 ];
 
 const RX_SVCS: [(&str, u32); 5] = [("PcaSvc", 4), ("InventorySvc", 4), ("lfsvc", 4), ("cbdhsvc", 4), ("DoSvc", 3)];
@@ -203,30 +205,53 @@ pub(crate) fn rx_install() -> Result<(), String> {
     let (fm, sh) = (rx_dir().join("rust-explorer.exe"), rx_dir().join("rs-shell.exe"));
     write_payload("rust-explorer.exe", &fm)?;
     write_payload("rs-shell.exe", &sh)?;
-    if reg_dword(RX_STATE, "AutoRestartShell").is_none() {
-        let v = reg_dword(WINLOGON_KEY, "AutoRestartShell").unwrap_or(1);
-        run("reg", &["add", RX_STATE, "/v", "AutoRestartShell", "/t", "REG_DWORD", "/d", &v.to_string(), "/f"])?;
+    if winrust_common::reg::get_dword(RX_STATE, "AutoRestartShell").is_none() {
+        let v = winrust_common::reg::get_dword(WINLOGON_KEY, "AutoRestartShell").unwrap_or(1);
+        if !winrust_common::reg::set_dword(RX_STATE, "AutoRestartShell", v) {
+            return Err(format!("{RX_STATE}: failed to save AutoRestartShell"));
+        }
     }
-    for (i, k) in RX_FOLDERS.iter().enumerate() {
-        let (bak, ours) = (rx_folders_bak(i), out("reg", &["query", &format!(r"{k}\command"), "/ve"]).is_ok_and(|c| c.to_lowercase().contains("rust-explorer")));
-        if !bak.is_file() && !ours && run("reg", &["query", k]).is_ok() {
+    for (i, _) in RX_LEGACY_FOLDERS {
+        let bak = rx_folders_bak(i);
+        if bak.is_file() {
+            let _ = run("reg", &["import", &bak.display().to_string()]);
+            let _ = fs::remove_file(&bak);
+        }
+    }
+    winrust_common::reg::heal_folder_verb_override();
+    for (i, k) in RX_FOLDERS {
+        let bak = rx_folders_bak(i);
+        let cmd_key = format!(r"{k}\command");
+        let ours = winrust_common::reg::get_str_opt(&cmd_key, None)
+            .is_some_and(|c| winrust_common::contains_ascii_ci(&c, "rust-explorer"));
+        if !bak.is_file() && !ours && winrust_common::reg::exists(k, None) {
             run("reg", &["export", k, &bak.display().to_string(), "/y"])?;
         }
     }
-    for k in RX_FOLDERS {
+    let open_cmd = format!("\"{}\" \"%1\"", fm.display());
+    for (_, k) in RX_FOLDERS {
         let c = format!(r"{k}\command");
-        run("reg", &["add", &c, "/ve", "/t", "REG_SZ", "/d", &format!("\"{}\" \"%1\"", fm.display()), "/f"])?;
-        run("reg", &["add", &c, "/v", "DelegateExecute", "/t", "REG_SZ", "/d", "", "/f"])?;
+        if !winrust_common::reg::set_str(&c, None, &open_cmd)
+            || !winrust_common::reg::set_str(&c, Some("DelegateExecute"), "")
+        {
+            return Err(format!("{c}: failed to register rust-explorer verb"));
+        }
     }
     let task_ok = register_logon_task("rs-overlay", &sh, "--overlay", true).is_ok();
     if task_ok {
-        let _ = run("reg", &["delete", RUN_KEY, "/v", "rs-overlay", "/f"]);
+        winrust_common::reg::delete_value(RUN_KEY, Some("rs-overlay"));
     } else {
         WARN.lock().unwrap_or_else(|e| e.into_inner()).push("rs-overlay task was not created: it starts via Run, with a Windows startup delay".into());
-        run("reg", &["add", RUN_KEY, "/v", "rs-overlay", "/t", "REG_SZ", "/d", &format!("\"{}\" --overlay", sh.display()), "/f"])?;
+        if !winrust_common::reg::set_str(RUN_KEY, Some("rs-overlay"), &format!("\"{}\" --overlay", sh.display())) {
+            return Err(format!("{RUN_KEY}: failed to register rs-overlay"));
+        }
     }
-    run("reg", &["add", RX_SWITCH, "/v", "ReplaceExplorer", "/t", "REG_DWORD", "/d", "1", "/f"])?;
-    run("reg", &["add", WINLOGON_KEY, "/v", "AutoRestartShell", "/t", "REG_DWORD", "/d", "0", "/f"])?;
+    if !winrust_common::reg::set_dword(RX_SWITCH, "ReplaceExplorer", 1) {
+        return Err(format!("{RX_SWITCH}: failed to set ReplaceExplorer"));
+    }
+    if !winrust_common::reg::set_dword(WINLOGON_KEY, "AutoRestartShell", 0) {
+        return Err(format!("{WINLOGON_KEY}: failed to clear AutoRestartShell"));
+    }
     if fresh {
         apply_service_trim();
     }
@@ -242,23 +267,26 @@ pub(crate) fn rx_install() -> Result<(), String> {
 }
 
 pub(crate) fn rx_uninstall() -> Result<(), String> {
-    let _ = run("reg", &["delete", RUN_KEY, "/v", "rs-overlay", "/f"]);
+    winrust_common::reg::delete_value(RUN_KEY, Some("rs-overlay"));
     stop_and_delete_task("rs-overlay");
-    let _ = run("reg", &["delete", RX_SWITCH, "/f"]);
+    winrust_common::reg::delete_tree(RX_SWITCH);
     kill_procs(&["rs-shell.exe"]);
     kill_procs(&["rust-explorer.exe"]);
     soft("service trim", restore_service_trim());
-    let back = reg_dword(RX_STATE, "AutoRestartShell").unwrap_or(1);
-    if reg_dword(WINLOGON_KEY, "AutoRestartShell") != Some(back) {
-        soft("AutoRestartShell", run("reg", &["add", WINLOGON_KEY, "/v", "AutoRestartShell", "/t", "REG_DWORD", "/d", &back.to_string(), "/f"]));
+    let back = winrust_common::reg::get_dword(RX_STATE, "AutoRestartShell").unwrap_or(1);
+    if winrust_common::reg::get_dword(WINLOGON_KEY, "AutoRestartShell") != Some(back) {
+        if !winrust_common::reg::set_dword(WINLOGON_KEY, "AutoRestartShell", back) {
+            soft("AutoRestartShell", Err(format!("{WINLOGON_KEY}: failed to restore AutoRestartShell")));
+        }
     }
-    for (i, k) in RX_FOLDERS.iter().enumerate() {
-        let _ = run("reg", &["delete", k, "/f"]);
+    for (i, k) in RX_FOLDERS.into_iter().chain(RX_LEGACY_FOLDERS) {
+        winrust_common::reg::delete_tree(k);
         let bak = rx_folders_bak(i);
         if bak.is_file() {
             soft(&format!("folder verbs {k} were not restored"), run("reg", &["import", &bak.display().to_string()]));
         }
     }
+    winrust_common::reg::heal_folder_verb_override();
     if winrust_common::proc::shell_explorers().is_empty() {
         if !winrust_common::launch::program(r"C:\Windows\explorer.exe") {
             let _ = winrust_common::proc::start_shell_explorer();
@@ -280,6 +308,6 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
         rm_dir(&lad.join("rs-shell"));
         rm_dir(&lad.join("rust-explorer"));
     }
-    let _ = run("reg", &["delete", RX_STATE, "/f"]);
+    winrust_common::reg::delete_tree(RX_STATE);
     Ok(())
 }

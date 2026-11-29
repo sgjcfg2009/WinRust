@@ -77,7 +77,66 @@ fn audio_devices() -> Vec<AudioDev> {
 }
 
 fn refresh_audio_devices() {
-    AUDIO_DEVS.set(audio_devices());
+    request_fly_refresh(Kind::Quick, false);
+}
+
+const WM_FLY_DATA: u32 = WM_APP + 60;
+
+struct FlyData {
+    nets: Option<(Vec<Net>, Option<Conn>)>,
+    audio: Option<Vec<AudioDev>>,
+}
+
+#[derive(Clone, Copy)]
+enum FlyReq {
+    Wifi { scan: bool },
+    Quick,
+}
+
+fn fly_worker() -> &'static std::sync::mpsc::Sender<FlyReq> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<FlyReq>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<FlyReq>();
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            while let Ok(mut req) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    req = newer;
+                }
+                let data = match req {
+                    FlyReq::Wifi { scan } => {
+                        if scan {
+                            for_each_wlan(|h, g| { let _ = WlanScan(h, g, null(), null(), null()); });
+                        }
+                        FlyData { nets: Some(collect_nets()), audio: None }
+                    }
+                    FlyReq::Quick => {
+                        let audio = audio_devices();
+                        let nets = collect_nets();
+                        FlyData { nets: Some(nets), audio: Some(audio) }
+                    }
+                };
+                let hw = FLY_HWND_ATOMIC.load(Relaxed) as HWND;
+                if !hw.is_null() && IsWindow(hw) != 0 {
+                    let raw = Box::into_raw(Box::new(data));
+                    if PostMessageW(hw, WM_FLY_DATA, raw as usize, 0) == 0 {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+            }
+            windows::Win32::System::Com::CoUninitialize();
+        });
+        tx
+    })
+}
+
+fn request_fly_refresh(k: Kind, scan: bool) {
+    let req = match k {
+        Kind::Wifi => FlyReq::Wifi { scan },
+        Kind::Quick => FlyReq::Quick,
+        _ => return,
+    };
+    let _ = fly_worker().send(req);
 }
 
 struct Net {
@@ -126,8 +185,10 @@ fn phy_name(t: i32) -> &'static str {
 
 static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new());
 static START_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static FLY_HWND_ATOMIC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BRIGHT: AtomicI32 = AtomicI32::new(-1);
+static NO_WMI_BRIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
     static FLY: Cell<Option<Kind>> = const { Cell::new(None) };
@@ -247,21 +308,44 @@ fn is_junk_exe(name_lower: &str) -> bool {
 
 fn is_gui_exe(path: &std::path::Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else { return false };
-    let mut dos = [0u8; 64];
-    if f.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
-        return false;
+    use std::os::windows::fs::MetadataExt;
+    static PE_CACHE: Mutex<Option<HashMap<String, (u64, u64, bool)>>> = Mutex::new(None);
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let key = path.to_string_lossy().to_ascii_lowercase();
+    let sig = (meta.file_size(), meta.last_write_time());
+    {
+        let mut g = PE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = g.get_or_insert_with(HashMap::new);
+        if let Some(&(sz, mt, res)) = map.get(&key) {
+            if sz == sig.0 && mt == sig.1 {
+                return res;
+            }
+        }
     }
-    let pe_off = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
-    if f.seek(SeekFrom::Start(pe_off)).is_err() {
-        return false;
+    let gui = (|| {
+        let mut f = std::fs::File::open(path).ok()?;
+        let mut dos = [0u8; 64];
+        f.read_exact(&mut dos).ok()?;
+        if &dos[0..2] != b"MZ" {
+            return Some(false);
+        }
+        let pe_off = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+        f.seek(SeekFrom::Start(pe_off)).ok()?;
+        let mut pe = [0u8; 96];
+        f.read_exact(&mut pe).ok()?;
+        if &pe[0..4] != b"PE\0\0" {
+            return Some(false);
+        }
+        Some(u16::from_le_bytes([pe[92], pe[93]]) == 2)
+    })()
+    .unwrap_or(false);
+    let mut g = PE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    if map.len() > 2048 {
+        map.clear();
     }
-    let mut pe = [0u8; 96];
-    if f.read_exact(&mut pe).is_err() || &pe[0..4] != b"PE\0\0" {
-        return false;
-    }
-    let sub = u16::from_le_bytes([pe[92], pe[93]]);
-    sub == 2
+    map.insert(key, (sig.0, sig.1, gui));
+    gui
 }
 
 fn scan_program_roots(v: &mut Vec<(String, Vec<u16>)>, have: &mut std::collections::HashSet<String>, have_exes: &mut std::collections::HashSet<String>) {
@@ -343,6 +427,7 @@ fn start_apps_watcher(dirs: &[PathBuf]) {
             },
             System::Threading::WaitForMultipleObjects,
         };
+        winrust_common::set_background_io_thread();
         let mask = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE;
         let handles: Vec<HANDLE> = watch_dirs
             .iter()
@@ -357,17 +442,38 @@ fn start_apps_watcher(dirs: &[PathBuf]) {
         }
         loop {
             let r = WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, u32::MAX);
-            let idx = r as usize;
+            let mut idx = r as usize;
             if idx >= handles.len() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            let _ = FindNextChangeNotification(handles[idx]);
+            // Wait for installer/updater bursts to go quiet for 3.5s before rescanning.
+            loop {
+                let _ = FindNextChangeNotification(handles[idx]);
+                let settle = WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, 3500);
+                if settle == 258 {
+                    break;
+                }
+                let next_i = settle as usize;
+                if next_i >= handles.len() {
+                    for h in handles {
+                        FindCloseChangeNotification(h);
+                    }
+                    return;
+                }
+                idx = next_i;
+            }
             load_apps();
         }
         for h in handles {
             FindCloseChangeNotification(h);
         }
+    });
+}
+
+pub fn spawn_load_apps() {
+    std::thread::spawn(|| {
+        winrust_common::set_background_io_thread();
+        load_apps();
     });
 }
 
@@ -657,24 +763,12 @@ fn lcd_io(code: u32, input: Option<[u8; 3]>) -> Option<[u8; 3]> {
     }
 }
 
-fn read_brightness() {
-    std::thread::spawn(|| {
-        let ac = unsafe {
-            let mut s: windows_sys::Win32::System::Power::SYSTEM_POWER_STATUS = zeroed();
-            windows_sys::Win32::System::Power::GetSystemPowerStatus(&mut s) != 0 && s.ACLineStatus == 1
-        };
-        let v = lcd_io(0x23_0498, None).map(|b| if ac { b[1] } else { b[2] } as i32).filter(|v| *v <= 100).or_else(|| {
-            let o = Command::new("powershell").args(["-NoProfile", "-Command", "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue).CurrentBrightness"]).creation_flags(NO_WINDOW).output();
-            o.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-        });
-        BRIGHT.store(v.unwrap_or(-1), Relaxed);
-    });
+enum BrightOp<'a> {
+    Get(&'a mut Option<i32>),
+    Set(u32),
 }
 
-static BRIGHT_REQ: (Mutex<Option<i32>>, std::sync::Condvar) = (Mutex::new(None), std::sync::Condvar::new());
-static BRIGHT_WORKER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-
-fn set_monitor_brightness_dxva2(b: u32) -> bool {
+fn with_primary_monitors(mut op: BrightOp<'_>) -> bool {
     use windows_sys::Win32::{
         Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint},
         System::LibraryLoader::{GetProcAddress, LoadLibraryW},
@@ -685,6 +779,10 @@ fn set_monitor_brightness_dxva2(b: u32) -> bool {
         h: HANDLE,
         desc: [u16; 128],
     }
+    let proc_name: &[u8] = match op {
+        BrightOp::Get(_) => b"GetMonitorBrightness\0",
+        BrightOp::Set(_) => b"SetMonitorBrightness\0",
+    };
     unsafe {
         let lib = LoadLibraryW(wide("dxva2.dll").as_ptr());
         if lib.is_null() {
@@ -692,13 +790,12 @@ fn set_monitor_brightness_dxva2(b: u32) -> bool {
         }
         let get_n = GetProcAddress(lib, b"GetNumberOfPhysicalMonitorsFromHMONITOR\0".as_ptr());
         let get_m = GetProcAddress(lib, b"GetPhysicalMonitorsFromHMONITOR\0".as_ptr());
-        let set_b = GetProcAddress(lib, b"SetMonitorBrightness\0".as_ptr());
         let dst_m = GetProcAddress(lib, b"DestroyPhysicalMonitors\0".as_ptr());
+        let target = GetProcAddress(lib, proc_name.as_ptr());
         let mut ok = false;
-        if let (Some(gn), Some(gm), Some(sb), Some(dm)) = (get_n, get_m, set_b, dst_m) {
+        if let (Some(gn), Some(gm), Some(dm), Some(t)) = (get_n, get_m, dst_m, target) {
             let gn: unsafe extern "system" fn(HMONITOR, *mut u32) -> i32 = std::mem::transmute(gn);
             let gm: unsafe extern "system" fn(HMONITOR, u32, *mut PhysMon) -> i32 = std::mem::transmute(gm);
-            let sb: unsafe extern "system" fn(HANDLE, u32) -> i32 = std::mem::transmute(sb);
             let dm: unsafe extern "system" fn(u32, *const PhysMon) -> i32 = std::mem::transmute(dm);
             let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
             let mut cnt = 0u32;
@@ -706,8 +803,21 @@ fn set_monitor_brightness_dxva2(b: u32) -> bool {
                 let mut mons = vec![PhysMon { h: null_mut(), desc: [0; 128] }; cnt as usize];
                 if gm(mon, cnt, mons.as_mut_ptr()) != 0 {
                     for pm in &mons {
-                        if sb(pm.h, b) != 0 {
-                            ok = true;
+                        match &mut op {
+                            BrightOp::Get(cur) => {
+                                let f: unsafe extern "system" fn(HANDLE, *mut u32, *mut u32, *mut u32) -> i32 = std::mem::transmute(t);
+                                let (mut min_b, mut cur_b, mut max_b) = (0u32, 0u32, 0u32);
+                                if f(pm.h, &mut min_b, &mut cur_b, &mut max_b) != 0 && max_b > min_b {
+                                    **cur = Some(((cur_b.saturating_sub(min_b)) * 100 / (max_b - min_b)).min(100) as i32);
+                                    ok = true;
+                                }
+                            }
+                            BrightOp::Set(b) => {
+                                let f: unsafe extern "system" fn(HANDLE, u32) -> i32 = std::mem::transmute(t);
+                                if f(pm.h, *b) != 0 {
+                                    ok = true;
+                                }
+                            }
                         }
                     }
                     dm(cnt, mons.as_ptr());
@@ -717,6 +827,47 @@ fn set_monitor_brightness_dxva2(b: u32) -> bool {
         FreeLibrary(lib);
         ok
     }
+}
+
+fn get_monitor_brightness_dxva2() -> Option<i32> {
+    let mut cur = None;
+    with_primary_monitors(BrightOp::Get(&mut cur));
+    cur
+}
+
+fn read_brightness() {
+    std::thread::spawn(|| {
+        let ac = unsafe {
+            let mut s: windows_sys::Win32::System::Power::SYSTEM_POWER_STATUS = zeroed();
+            windows_sys::Win32::System::Power::GetSystemPowerStatus(&mut s) != 0 && s.ACLineStatus == 1
+        };
+        let v = lcd_io(0x23_0498, None)
+            .map(|b| if ac { b[1] } else { b[2] } as i32)
+            .filter(|v| *v <= 100)
+            .or_else(get_monitor_brightness_dxva2)
+            .or_else(|| {
+                if NO_WMI_BRIGHT.load(Relaxed) {
+                    return None;
+                }
+                let o = Command::new("powershell")
+                    .args(["-NoProfile", "-Command", "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue).CurrentBrightness"])
+                    .creation_flags(NO_WINDOW)
+                    .output();
+                let parsed = o.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok());
+                if parsed.is_none() {
+                    NO_WMI_BRIGHT.store(true, Relaxed);
+                }
+                parsed
+            });
+        BRIGHT.store(v.unwrap_or(-1), Relaxed);
+    });
+}
+
+static BRIGHT_REQ: (Mutex<Option<i32>>, std::sync::Condvar) = (Mutex::new(None), std::sync::Condvar::new());
+static BRIGHT_WORKER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn set_monitor_brightness_dxva2(b: u32) -> bool {
+    with_primary_monitors(BrightOp::Set(b))
 }
 
 fn set_brightness(v: i32) {
@@ -731,7 +882,10 @@ fn set_brightness(v: i32) {
                 };
                 drop(g);
                 let b = val.clamp(0, 100) as u8;
-                if lcd_io(0x23_049C, Some([3, b, b])).is_none() && !set_monitor_brightness_dxva2(b as u32) {
+                if lcd_io(0x23_049C, Some([3, b, b])).is_none()
+                    && !set_monitor_brightness_dxva2(b as u32)
+                    && !NO_WMI_BRIGHT.load(Relaxed)
+                {
                     let c = format!("Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={val}}}");
                     let _ = Command::new("powershell").args(["-NoProfile", "-Command", &c]).creation_flags(NO_WINDOW).output();
                 }
@@ -814,7 +968,7 @@ unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<
     }
 }
 
-unsafe fn read_nets() {
+unsafe fn collect_nets() -> (Vec<Net>, Option<Conn>) {
     let mut nets: Vec<Net> = vec![];
     let mut conn: Option<Conn> = None;
     for_each_wlan(|h, g| {
@@ -832,6 +986,10 @@ unsafe fn read_nets() {
     });
     nets.sort_by_key(|n| (!n.connected, -n.q));
     nets.truncate(7);
+    (nets, conn)
+}
+
+unsafe fn apply_nets(nets: Vec<Net>, conn: Option<Conn>) {
     NETS.set(nets);
     CONN.set(conn);
     let on = NETS.with_borrow(|n| n.iter().find(|n| n.connected).map(|n| n.ssid.clone()));
@@ -844,6 +1002,10 @@ unsafe fn read_nets() {
             NOTE.set(format!("Could not connect to “{ssid}”"));
         }
     }
+}
+
+unsafe fn read_nets() {
+    request_fly_refresh(Kind::Wifi, false);
 }
 
 unsafe fn start_connecting(ssid: &str) {
@@ -1279,6 +1441,7 @@ pub fn close() {
     let h = FH.get();
     FLY.set(None);
     START_HWND.store(0, Relaxed);
+    FLY_HWND_ATOMIC.store(0, Relaxed);
     if !h.is_null() && unsafe { IsWindow(h) != 0 } {
         unsafe {
             KillTimer(h, 1);
@@ -1314,22 +1477,20 @@ pub fn toggle(k: Kind) {
         CAL.set((t.wYear as i32, t.wMonth as i32));
         match k {
             Kind::Wifi => {
-                for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null()));
-                read_nets();
+                request_fly_refresh(Kind::Wifi, true);
             }
             Kind::Quick => {
                 QUICK_SUB.set(0);
                 read_volume();
                 read_brightness();
-                read_nets();
-                refresh_audio_devices();
+                request_fly_refresh(Kind::Quick, false);
                 crate::quick::refresh();
             }
             Kind::Start => {
                 START_ALL.set(false);
                 START_CTX.set(None);
                 if APPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-                    std::thread::spawn(load_apps);
+                    spawn_load_apps();
                 }
             }
             _ => {}
@@ -1367,6 +1528,7 @@ pub fn toggle(k: Kind) {
             FH.set(hw);
         }
         DragAcceptFiles(hw, (k == Kind::Start) as i32);
+        FLY_HWND_ATOMIC.store(hw as isize, Relaxed);
         START_HWND.store(if k == Kind::Start { hw as isize } else { 0 }, Relaxed);
         FIN.set((x, fy));
         T0.set(now_ms());
@@ -1454,8 +1616,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
         }
         Act::WifiMore => {
             if FLY.get() == Some(Kind::Quick) {
-                for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null()));
-                read_nets();
+                request_fly_refresh(Kind::Wifi, true);
                 PASS.set(None);
                 QUICK_SUB.set(2);
             } else {
@@ -1491,8 +1652,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             if let Some(id) = id {
                 set_audio_device(&id);
                 refresh_audio_devices();
-                EP.set(None);
-                read_volume();
+                reset_audio();
                 refresh_status();
                 InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
             }
@@ -2752,17 +2912,29 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             close();
         }
         WM_DROPFILES => on_files(hw, wp as HDROP),
+        WM_FLY_DATA => {
+            let d = *Box::from_raw(wp as *mut FlyData);
+            if let Some((nets, conn)) = d.nets {
+                apply_nets(nets, conn);
+                if k == Kind::Wifi && PASS.with_borrow(|p| p.is_none()) {
+                    let (w, h) = (sc(size(k).0), sc(size(k).1));
+                    let (x, _) = FIN.get();
+                    let y = pop_y(h);
+                    FIN.set((x, y));
+                    SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            if let Some(audio) = d.audio {
+                AUDIO_DEVS.set(audio);
+            }
+            InvalidateRect(hw, null(), 0);
+        }
         WM_TIMER if wp == 2 => {
             InvalidateRect(hw, null(), 0);
         }
         WM_TIMER => {
             if k == Kind::Wifi && PASS.with_borrow(|p| p.is_none()) {
                 read_nets();
-                let (w, h) = (sc(size(k).0), sc(size(k).1));
-                let (x, _) = FIN.get();
-                let y = pop_y(h);
-                FIN.set((x, y));
-                SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             InvalidateRect(hw, null(), 0);
         }

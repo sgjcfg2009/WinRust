@@ -123,6 +123,15 @@ pub enum MI {
     Sub(&'static str, Vec<MI>),
 }
 
+pub const WM_SAMPLE_DONE: u32 = 0x8000 + 20;
+pub const WM_STARTUP_DONE: u32 = 0x8000 + 21;
+
+pub enum BgCmd {
+    Sample { want_gpu_temp: bool, gpu_temp_always: bool, want_etw: bool },
+    LoadStartup,
+    Stop,
+}
+
 pub struct App {
     pub win: nwg::Window,
     pub search: nwg::TextInput,
@@ -141,6 +150,8 @@ pub struct App {
     pub mem_old_bmp: Cell<isize>,
     pub search_rect: Cell<R>,
     pub last_tick: Cell<Instant>,
+    pub bg_tx: std::sync::mpsc::Sender<BgCmd>,
+    pub sampling: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for App {
@@ -704,10 +715,28 @@ impl App {
         }
         self.search.set_text("");
         if p == Page::Startup {
-            self.data.borrow_mut().load_startup();
+            self.request_startup();
         }
         self.rebuild();
         self.save_settings();
+    }
+
+    pub fn request_startup(&self) {
+        let _ = self.bg_tx.send(BgCmd::LoadStartup);
+    }
+
+    pub fn apply_startup(&self, items: Vec<startup::Item>) {
+        self.data.borrow_mut().startup = items;
+        self.rebuild();
+        self.invalidate();
+    }
+
+    pub fn apply_sample(&self, snap: Box<DataSnap>) {
+        self.data.borrow_mut().apply_snap(*snap);
+        if !self.hidden() {
+            self.rebuild();
+            self.invalidate();
+        }
     }
 
     pub fn rebuild(&self) {
@@ -751,21 +780,24 @@ impl App {
 
     pub fn tick(&self) {
         {
-            let ui = self.ui.borrow();
-            self.data.borrow_mut().want_gpu_temp = ui.page == Page::Performance && matches!(ui.perf_sel, PerfKind::Gpu(_));
-        }
-        self.data.borrow_mut().refresh();
-        if self.hidden() {
-            return;
-        }
-        self.rebuild();
-        {
             let mut ui = self.ui.borrow_mut();
             if ui.toast.as_ref().is_some_and(|t| t.1.elapsed() > Duration::from_secs(4)) {
                 ui.toast = None;
+                drop(ui);
+                self.invalidate();
             }
         }
-        self.invalidate();
+        if self.sampling.swap(true, std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let (want_gpu_temp, gpu_temp_always, want_etw) = {
+            let ui = self.ui.borrow();
+            let d = self.data.borrow();
+            (ui.page == Page::Performance && matches!(ui.perf_sel, PerfKind::Gpu(_)), d.cfg.gpu_temp_always, d.cfg.etw)
+        };
+        if self.bg_tx.send(BgCmd::Sample { want_gpu_temp, gpu_temp_always, want_etw }).is_err() {
+            self.sampling.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     pub fn toast(&self, msg: &str) {
@@ -962,19 +994,18 @@ impl App {
                     let mut d = self.data.borrow_mut();
                     if !d.is_admin {
                         "Per-process network needs administrator rights - run the program as administrator".to_string()
-                    } else if let Some(s) = d.etw.take() {
-                        crate::net::stop(s);
-                        d.net.clear();
+                    } else if d.cfg.etw {
                         d.cfg.etw = false;
+                        d.net.clear();
                         "Per-process network is off".into()
                     } else {
-                        d.etw = crate::net::start();
-                        d.cfg.etw = d.etw.is_some();
-                        if d.etw.is_some() { "Per-process network is on ('Network' column)".into() } else { "Could not start ETW".into() }
+                        d.cfg.etw = true;
+                        "Per-process network is on ('Network' column)".into()
                     }
                 };
-                self.toast(&msg);
                 self.save_settings();
+                self.tick();
+                self.toast(&msg);
                 return;
             }
             Act::ToggleGpuTemp => {
@@ -1110,8 +1141,7 @@ impl App {
                     None => return,
                 }
             };
-            self.data.borrow_mut().load_startup();
-            self.rebuild();
+            self.request_startup();
             self.toast(&msg);
             return;
         }
@@ -1135,8 +1165,7 @@ impl App {
                 None => return,
             }
         };
-        self.data.borrow_mut().load_startup();
-        self.rebuild();
+        self.request_startup();
         self.toast(&msg);
     }
 
@@ -1202,7 +1231,6 @@ impl App {
         let (sc, sd) = ui.sort_of(Page::Processes);
         d.cfg.sort = sc;
         d.cfg.desc = sd;
-        d.cfg.etw = d.etw.is_some();
         let (p, s) = (self.win.position(), self.win.size());
         if p.0 > -10000 && s.0 > 100 {
             d.cfg.pos = p;
@@ -1228,9 +1256,7 @@ impl App {
         if let Some(h) = self.win.handle.hwnd() {
             unsafe { UnregisterHotKey(h, 1) };
         }
-        if let Some(s) = self.data.borrow_mut().etw.take() {
-            crate::net::stop(s);
-        }
+        let _ = self.bg_tx.send(BgCmd::Stop);
         self.tray.set_visibility(false);
         nwg::stop_thread_dispatch();
     }

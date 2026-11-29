@@ -422,6 +422,7 @@ impl Theme {
     fn line(&self) -> String {
         format!("{}\t{}\t{}\t{}", self.name.replace(['\t', '\r', '\n'], " "), self.style.name(), self.opacity, colors_text(&self.colors, ";"))
     }
+    #[cfg(test)]
     fn parse(l: &str) -> Option<Theme> {
         let mut f = l.trim_end_matches('\r').splitn(4, '\t');
         let name = f.next().filter(|n| !n.trim().is_empty())?.to_string();
@@ -437,15 +438,6 @@ impl Theme {
         save_colors(self.colors);
         set_style(self.style);
     }
-}
-
-fn themes_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("themes.txt"))
-}
-
-#[allow(dead_code)]
-fn themes() -> Vec<Theme> {
-    themes_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default().lines().filter_map(Theme::parse).collect()
 }
 
 pub fn reset_all() {
@@ -491,12 +483,30 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     ch(0) | ch(8) << 8 | ch(16) << 16
 }
 
-pub unsafe fn backdrop(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: windows_sys::Win32::Foundation::RECT, scale: f32) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BackdropKey {
+    left: i32,
+    top: i32,
+    w: i32,
+    h: i32,
+    style: u8,
+    scale_bits: u32,
+    bg: u32,
+    accent: u32,
+}
+
+struct BackdropSlot {
+    key: BackdropKey,
+    mem_dc: isize,
+    bmp: isize,
+    old: isize,
+}
+
+static BACKDROP_CACHE: Mutex<Vec<BackdropSlot>> = Mutex::new(Vec::new());
+
+unsafe fn draw_backdrop_uncached(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: windows_sys::Win32::Foundation::RECT, scale: f32) {
     use windows_sys::Win32::Graphics::GdiPlus::*;
     let ruby = style() == Style::Ruby;
-    if !style().light() && !ruby {
-        return;
-    }
     let mut g: *mut GpGraphics = std::ptr::null_mut();
     if unsafe { GdipCreateFromHDC(dc, &mut g) } != 0 || g.is_null() {
         return;
@@ -552,6 +562,64 @@ pub unsafe fn backdrop(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: windows_sy
         GdipDeletePen(pen);
         GdipDeleteBrush(br as *mut GpBrush);
         GdipDeleteGraphics(g);
+    }
+}
+
+pub unsafe fn backdrop(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: windows_sys::Win32::Foundation::RECT, scale: f32) {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let st = style();
+    let ruby = st == Style::Ruby;
+    if !st.light() && !ruby {
+        return;
+    }
+    let w = (r.right - r.left).max(0);
+    let h = (r.bottom - r.top).max(0);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let p = pal();
+    let key = BackdropKey {
+        left: r.left,
+        top: r.top,
+        w,
+        h,
+        style: ALL.iter().position(|&v| v == st).unwrap_or(0) as u8,
+        scale_bits: scale.max(0.5).to_bits(),
+        bg: p.bg,
+        accent: p.accent,
+    };
+    let mut cache = BACKDROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = cache.iter().position(|e| e.key == key) {
+        let mem_dc = cache[pos].mem_dc as HDC;
+        if pos + 1 != cache.len() {
+            let slot = cache.remove(pos);
+            cache.push(slot);
+        }
+        unsafe { BitBlt(dc, r.left, r.top, w, h, mem_dc, 0, 0, SRCCOPY) };
+        return;
+    }
+    unsafe {
+        let mem_dc = CreateCompatibleDC(dc);
+        let bmp = CreateCompatibleBitmap(dc, w, h);
+        if mem_dc.is_null() || bmp.is_null() {
+            if !bmp.is_null() { DeleteObject(bmp as _); }
+            if !mem_dc.is_null() { DeleteDC(mem_dc); }
+            drop(cache);
+            draw_backdrop_uncached(dc, r, scale);
+            return;
+        }
+        let old = SelectObject(mem_dc, bmp as _);
+        SetViewportOrgEx(mem_dc, -r.left, -r.top, std::ptr::null_mut());
+        draw_backdrop_uncached(mem_dc, r, scale);
+        SetViewportOrgEx(mem_dc, 0, 0, std::ptr::null_mut());
+        BitBlt(dc, r.left, r.top, w, h, mem_dc, 0, 0, SRCCOPY);
+        if cache.len() >= 4 {
+            let evicted = cache.remove(0);
+            SelectObject(evicted.mem_dc as HDC, evicted.old as _);
+            DeleteObject(evicted.bmp as _);
+            DeleteDC(evicted.mem_dc as HDC);
+        }
+        cache.push(BackdropSlot { key, mem_dc: mem_dc as isize, bmp: bmp as isize, old: old as isize });
     }
 }
 

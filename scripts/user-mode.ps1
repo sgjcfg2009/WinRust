@@ -15,7 +15,14 @@ $run = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run'
 # our own Shell override (if any) is never wanted any more
 cmd /c "reg delete `"$winlogon`" /v Shell /f >nul 2>&1"
 
-$folderKeys = 'HKCU:\Software\Classes\Directory\shell\open', 'HKCU:\Software\Classes\Folder\shell\open', 'HKCU:\Software\Classes\Drive\shell\open'
+# Never override base HKCU:\Software\Classes\Folder: that ProgID handles virtual Control Panel items (Programs & Features).
+foreach ($legacy in 'HKCU:\Software\Classes\Folder\shell\open', 'HKCU:\Software\Classes\Folder\shell\explore') {
+    $cmd = (Get-ItemProperty "$legacy\command" -Name '(default)' -ErrorAction SilentlyContinue).'(default)'
+    if ($cmd -and $cmd -match 'rust-explorer') {
+        Remove-Item $legacy -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+$folderKeys = 'HKCU:\Software\Classes\Directory\shell\open', 'HKCU:\Software\Classes\Drive\shell\open'
 
 if ($Undo) {
     cmd /c "reg delete `"$run`" /v rs-overlay /f >nul 2>&1"

@@ -4,18 +4,26 @@ use windows_sys::{
     Win32::{Foundation::{HWND, LPARAM}, Graphics::Dwm::DwmGetWindowAttribute, UI::WindowsAndMessaging::*},
 };
 
-static HIDDEN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static STATE: Mutex<(Vec<isize>, Vec<isize>)> = Mutex::new((Vec::new(), Vec::new()));
 
 pub fn toggle() {
-    let mut hid = HIDDEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let (hid, scratch) = &mut *state;
+    scratch.clear();
     unsafe {
-        let mut v: Vec<isize> = vec![];
-        EnumWindows(Some(collect), &mut v as *mut _ as LPARAM);
-        if !v.is_empty() {
-            v.iter().for_each(|&h| { ShowWindowAsync(h as HWND, SW_MINIMIZE); });
-            *hid = v;
+        EnumWindows(Some(collect), scratch as *mut Vec<isize> as LPARAM);
+        if !scratch.is_empty() {
+            for &h in scratch.iter() {
+                ShowWindowAsync(h as HWND, SW_MINIMIZE);
+            }
+            std::mem::swap(hid, scratch);
+            scratch.clear();
         } else {
-            hid.iter().for_each(|&h| { if IsWindow(h as HWND) != 0 { ShowWindowAsync(h as HWND, SW_RESTORE); } });
+            for &h in hid.iter() {
+                if IsWindow(h as HWND) != 0 {
+                    ShowWindowAsync(h as HWND, SW_RESTORE);
+                }
+            }
             hid.clear();
         }
     }

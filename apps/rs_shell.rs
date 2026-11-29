@@ -34,7 +34,11 @@ fn find_ic(s: &str, needle: &str) -> Option<usize> {
 }
 
 fn contains_ic(s: &str, needle: &str) -> bool {
-    find_ic(s, needle).is_some()
+    if needle.is_ascii() {
+        winrust_common::contains_ascii_ci(s, needle)
+    } else {
+        find_ic(s, needle).is_some()
+    }
 }
 
 use winrust_common::with_wide;
@@ -254,19 +258,33 @@ fn log(msg: &str) {
     winrust_common::log("rs-shell", msg);
 }
 
+fn launch_topbar(bar_exe: &PathBuf) -> Option<Child> {
+    if !winrust_common::proc::elevated()
+        && winrust_common::reg::exists(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\topbar", None)
+    {
+        if quiet("schtasks").args(["/run", "/tn", "topbar"]).status().is_ok_and(|s| s.success()) {
+            for _ in 0..20 {
+                if bar_up() {
+                    log("topbar launched via elevated scheduled task");
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    let r = quiet(bar_exe).spawn();
+    log(&format!("topbar spawn -> {:?}", r.as_ref().map(|_| ())));
+    r.ok()
+}
+
 fn run_shell() {
     winrust_common::signal_shell_ready();
     log("start");
     let mut mm = MINIMIZEDMETRICS { cbSize: size_of::<MINIMIZEDMETRICS>() as u32, iWidth: 0, iHorzGap: 0, iVertGap: 0, iArrange: ARW_HIDE as i32 };
     unsafe { SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, mm.cbSize, &mut mm as *mut _ as _, 0) };
     let wp = thread::spawn(set_wallpaper);
-    let bar_child = if !bar_up() {
-        let r = quiet(find_exe("topbar.exe")).spawn();
-        log(&format!("topbar spawn -> {:?}", r.as_ref().map(|_| ())));
-        r.ok()
-    } else {
-        None
-    };
+    let bar_exe = find_exe("topbar.exe");
+    let bar_child = if !bar_up() { launch_topbar(&bar_exe) } else { None };
     let hotkeys = find_exe("reshell.exe");
     if hotkeys.exists() {
         log(&format!("reshell spawn -> {:?}", quiet(&hotkeys).spawn().map(|_| ())));
@@ -418,7 +436,7 @@ fn overlay() {
     let bar_exe = find_exe("topbar.exe");
     let has_bar = bar_exe.exists();
     if has_bar && !bar_up() {
-        log(&format!("topbar spawn -> {:?}", quiet(&bar_exe).spawn().map(|_| ())));
+        let _ = launch_topbar(&bar_exe);
     }
     let hk = find_exe("reshell.exe");
     if hk.exists() {
@@ -505,7 +523,8 @@ fn overlay_watch(replace: bool, has_bar: bool, desktop: PathBuf, up: impl Fn() -
             continue;
         }
         starts += 1;
-        if starts > 3 || quiet(&bar_exe).spawn().is_err() {
+        let respawned = if starts <= 3 { launch_topbar(&bar_exe); bar_up() || starts < 3 } else { false };
+        if starts > 3 || (!respawned && !bar_exe.exists()) {
             let _ = quiet(&bar_exe).arg("--restore").status();
             if replace {
                 start_shell_explorer();
@@ -540,6 +559,7 @@ fn bootstrap() -> bool {
 
 fn main() {
     winrust_common::install_panic_hook("rs-shell");
+    winrust_common::reg::heal_folder_verb_override();
     let a: Vec<String> = std::env::args().skip(1).collect();
     if !a.is_empty() && a.first().map(String::as_str) != Some("--overlay") {
         unsafe {
@@ -570,7 +590,7 @@ fn main() {
             if !find_exe("topbar.exe").exists() {
                 eprintln!("refusing: topbar.exe is not next to {} (no bar = no way to launch anything)", exe.display());
                 1
-            } else if reg(&["add", WINLOGON, "/v", "Shell", "/t", "REG_SZ", "/d", &exe.to_string_lossy(), "/f"]).is_some() {
+            } else if winrust_common::reg::set_str(WINLOGON, Some("Shell"), &exe.to_string_lossy()) {
                 println!("done: you get rs-shell instead of explorer at the next sign-in.\nundo: rs-shell --disable   (or: reg delete \"{WINLOGON}\" /v Shell /f)");
                 0
             } else {
@@ -579,7 +599,7 @@ fn main() {
             }
         }
         ["--disable"] => {
-            let _ = reg(&["delete", WINLOGON, "/v", "Shell", "/f"]);
+            let _ = winrust_common::reg::delete_value(WINLOGON, Some("Shell"));
             println!("done: normal shell at the next sign-in");
             0
         }

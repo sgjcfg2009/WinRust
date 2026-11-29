@@ -23,10 +23,18 @@ fn split_root(path: &str) -> Option<(windows_sys::Win32::System::Registry::HKEY,
     Some((hkey, sub))
 }
 
+fn resolve_root(path: &str) -> Option<(windows_sys::Win32::System::Registry::HKEY, String)> {
+    let sid = std::env::var(SID_ENV).ok().filter(|s| valid_sid(s));
+    let mapped = sid.as_deref().map(|s| for_user(path, s));
+    let eff = mapped.as_deref().unwrap_or(path);
+    let (root, sub) = split_root(eff)?;
+    Some((root, sub.to_string()))
+}
+
 pub fn exists(path: &str, name: Option<&str>) -> bool {
     use windows_sys::Win32::System::Registry::*;
-    let Some((root, sub)) = split_root(path) else { return false };
-    crate::with_wide(sub, |sub_p| unsafe {
+    let Some((root, sub)) = resolve_root(path) else { return false };
+    crate::with_wide(&sub, |sub_p| unsafe {
         let mut k = std::ptr::null_mut();
         if RegOpenKeyExW(root, sub_p, 0, KEY_READ, &mut k) != 0 {
             return false;
@@ -45,8 +53,8 @@ pub fn exists(path: &str, name: Option<&str>) -> bool {
 
 pub fn get_dword(path: &str, name: &str) -> Option<u32> {
     use windows_sys::Win32::System::Registry::*;
-    let (root, sub) = split_root(path)?;
-    crate::with_wide(sub, |sub_p| {
+    let (root, sub) = resolve_root(path)?;
+    crate::with_wide(&sub, |sub_p| {
         crate::with_wide(name, |name_p| unsafe {
             let mut k = std::ptr::null_mut();
             if RegOpenKeyExW(root, sub_p, 0, KEY_READ, &mut k) != 0 {
@@ -60,11 +68,11 @@ pub fn get_dword(path: &str, name: &str) -> Option<u32> {
     })
 }
 
-pub fn get_str(path: &str, name: &str) -> Option<String> {
+pub fn get_str_opt(path: &str, name: Option<&str>) -> Option<String> {
     use windows_sys::Win32::System::Registry::*;
-    let (root, sub) = split_root(path)?;
-    crate::with_wide(sub, |sub_p| {
-        crate::with_wide(name, |name_p| unsafe {
+    let (root, sub) = resolve_root(path)?;
+    crate::with_wide(&sub, |sub_p| {
+        crate::with_wide(name.unwrap_or(""), |name_p| unsafe {
             let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
             let mut stack = [0u16; 260];
             let mut len = (stack.len() * 2) as u32;
@@ -93,6 +101,109 @@ pub fn get_str(path: &str, name: &str) -> Option<String> {
     })
 }
 
+pub fn get_str(path: &str, name: &str) -> Option<String> {
+    get_str_opt(path, Some(name))
+}
+
+pub fn set_dword(path: &str, name: &str, val: u32) -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let Some((root, sub)) = resolve_root(path) else { return false };
+    crate::with_wide(&sub, |sub_p| {
+        crate::with_wide(name, |name_p| unsafe {
+            let mut k = std::ptr::null_mut();
+            if RegCreateKeyExW(root, sub_p, 0, std::ptr::null(), 0, KEY_SET_VALUE, std::ptr::null(), &mut k, std::ptr::null_mut()) != 0 {
+                return false;
+            }
+            let ok = RegSetValueExW(k, name_p, 0, REG_DWORD, (&val as *const u32).cast(), 4) == 0;
+            RegCloseKey(k);
+            ok
+        })
+    })
+}
+
+pub fn set_str_kind(path: &str, name: Option<&str>, val: &str, expand: bool) -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let Some((root, sub)) = resolve_root(path) else { return false };
+    let wide_val = crate::wide(val);
+    let ty = if expand { REG_EXPAND_SZ } else { REG_SZ };
+    crate::with_wide(&sub, |sub_p| {
+        crate::with_wide(name.unwrap_or(""), |name_p| unsafe {
+            let mut k = std::ptr::null_mut();
+            if RegCreateKeyExW(root, sub_p, 0, std::ptr::null(), 0, KEY_SET_VALUE, std::ptr::null(), &mut k, std::ptr::null_mut()) != 0 {
+                return false;
+            }
+            let ok = RegSetValueExW(k, name_p, 0, ty, wide_val.as_ptr().cast(), (wide_val.len() * 2) as u32) == 0;
+            RegCloseKey(k);
+            ok
+        })
+    })
+}
+
+pub fn set_str(path: &str, name: Option<&str>, val: &str) -> bool {
+    set_str_kind(path, name, val, false)
+}
+
+pub fn set_expand_str(path: &str, name: Option<&str>, val: &str) -> bool {
+    set_str_kind(path, name, val, true)
+}
+
+pub fn delete_value(path: &str, name: Option<&str>) -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let Some((root, sub)) = resolve_root(path) else { return false };
+    crate::with_wide(&sub, |sub_p| {
+        crate::with_wide(name.unwrap_or(""), |name_p| unsafe {
+            let mut k = std::ptr::null_mut();
+            let rc = RegOpenKeyExW(root, sub_p, 0, KEY_SET_VALUE, &mut k);
+            if rc == 2 {
+                return true;
+            }
+            if rc != 0 {
+                return false;
+            }
+            let del_rc = RegDeleteValueW(k, name_p);
+            RegCloseKey(k);
+            del_rc == 0 || del_rc == 2
+        })
+    })
+}
+
+pub fn delete_tree(path: &str) -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let Some((root, sub)) = resolve_root(path) else { return false };
+    if sub.is_empty() {
+        return false;
+    }
+    crate::with_wide(&sub, |sub_p| unsafe {
+        let rc = RegDeleteTreeW(root, sub_p);
+        rc == 0 || rc == 2
+    })
+}
+
+pub fn subkeys(path: &str) -> Vec<String> {
+    use windows_sys::Win32::System::Registry::*;
+    let mut out = Vec::new();
+    let Some((root, sub)) = resolve_root(path) else { return out };
+    crate::with_wide(&sub, |sub_p| unsafe {
+        let mut k = std::ptr::null_mut();
+        if RegOpenKeyExW(root, sub_p, 0, KEY_ENUMERATE_SUB_KEYS, &mut k) != 0 {
+            return;
+        }
+        let mut idx = 0u32;
+        let mut name = [0u16; 260];
+        loop {
+            let mut len = name.len() as u32;
+            let rc = RegEnumKeyExW(k, idx, name.as_mut_ptr(), &mut len, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            if rc != 0 {
+                break;
+            }
+            out.push(String::from_utf16_lossy(&name[..len as usize]));
+            idx += 1;
+        }
+        RegCloseKey(k);
+    });
+    out
+}
+
 pub fn dword(out: &str) -> Option<u32> {
     match value(out)? {
         ("REG_DWORD", d) => u32::from_str_radix(d.trim_start_matches("0x"), 16).ok(),
@@ -114,6 +225,30 @@ pub fn for_user(arg: &str, sid: &str) -> String {
 pub fn user_args(args: &[&str]) -> Vec<String> {
     let sid = std::env::var(SID_ENV).ok().filter(|s| valid_sid(s));
     args.iter().map(|a| sid.as_deref().map_or_else(|| a.to_string(), |s| for_user(a, s))).collect()
+}
+
+/// Remove legacy `Folder\shell\{open,explore}` overrides pointing at `rust-explorer`.
+/// Overriding the base `Folder` ProgID breaks Control Panel applets such as Programs and Features.
+pub fn heal_folder_verb_override() -> bool {
+    let mut changed = false;
+    for sub in ["open", "explore"] {
+        let key = format!(r"HKCU\Software\Classes\Folder\shell\{sub}");
+        let cmd_key = format!(r"{key}\command");
+        let points_to_rx = get_str_opt(&cmd_key, None)
+            .is_some_and(|v| crate::contains_ascii_ci(&v, "rust-explorer"));
+        if points_to_rx && delete_tree(&key) {
+            changed = true;
+        }
+    }
+    if changed && subkeys(r"HKCU\Software\Classes\Folder\shell").is_empty() {
+        let _ = delete_tree(r"HKCU\Software\Classes\Folder\shell");
+    }
+    if changed {
+        unsafe {
+            windows_sys::Win32::UI::Shell::SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null());
+        }
+    }
+    changed
 }
 
 #[cfg(test)]

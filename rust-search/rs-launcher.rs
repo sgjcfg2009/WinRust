@@ -15,8 +15,8 @@ use windows_sys::Win32::{
         Dwm::DwmSetWindowAttribute,
         Gdi::*,
         GdiPlus::{
-            FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromHICON, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush,
-            GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDisposeImage, GdipDrawImageRectI, GdipDrawPath, GdipFillPath, GdipSetInterpolationMode, GdipSetSmoothingMode, GdiplusStartup,
+            FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromHICON, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill,
+            GdipDeleteGraphics, GdipDeletePath, GdipDisposeImage, GdipDrawImageRectI, GdipDrawPath, GdipFillPath, GdipSetInterpolationMode, GdipSetSmoothingMode, GdiplusStartup,
             GdiplusStartupInput, GpBitmap, GpBrush, GpGraphics, GpImage, GpPath, GpPen, GpSolidFill, InterpolationModeHighQualityBicubic, SmoothingModeAntiAlias, UnitPixel,
         },
     },
@@ -115,6 +115,7 @@ struct St {
     caret: bool,
     mouse: (i32, i32),
     icons: HashMap<String, isize>,
+    icons_pending: std::collections::HashSet<String>,
     rename: Option<String>,
     saved: Vec<u16>,
     busy: bool,
@@ -191,6 +192,7 @@ fn target_height(s: &St) -> f32 {
 
 const WM_RESULTS: u32 = WM_APP + 8;
 const WM_PROGRAMS: u32 = WM_APP + 9;
+const WM_ICON_READY: u32 = WM_APP + 12;
 static QUERY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ANSWER: std::sync::Mutex<Option<(u64, Vec<String>)>> = std::sync::Mutex::new(None);
 static PROGRAMS_DATA: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
@@ -738,6 +740,21 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                     text_changed(h);
                 }
             }
+            0
+        }
+        WM_ICON_READY => {
+            let (p, hicon_val) = *Box::from_raw(wp as *mut (String, isize));
+            let hicon = hicon_val as HICON;
+            let mut bmp: *mut GpBitmap = null_mut();
+            if !hicon.is_null() {
+                GdipCreateBitmapFromHICON(hicon, &mut bmp);
+                DestroyIcon(hicon);
+            }
+            st(|s| {
+                s.icons_pending.remove(&p);
+                s.icons.insert(p, bmp as isize);
+            });
+            InvalidateRect(h, null(), 0);
             0
         }
         WM_ERASEBKGND => 1,
@@ -1348,18 +1365,18 @@ unsafe fn icon_path(p: &str) -> String {
     if n > 0 && n < b.len() { String::from_utf16_lossy(&b[..n]) } else { e }
 }
 
-unsafe fn extract_hires_icon(path: &[u16], scale: f32) -> isize {
+unsafe fn extract_hires_hicon(path: &[u16], scale: f32) -> HICON {
     const IID_IIMAGELIST: windows_sys::core::GUID = windows_sys::core::GUID { data1: 0x46EB_5926, data2: 0x582E, data3: 0x4017, data4: [0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50] };
     let mut fi: SHFILEINFOW = zeroed();
     if SHGetFileInfoW(path.as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX) == 0 {
         if SHGetFileInfoW(path.as_ptr(), 0x80, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) == 0 {
-            return 0;
+            return null_mut();
         }
     }
     let list_id = if scale > 1.75 { 4 } else { 2 };
     let mut il: *mut core::ffi::c_void = null_mut();
     if SHGetImageList(list_id, &IID_IIMAGELIST, &mut il) != 0 || il.is_null() {
-        return 0;
+        return null_mut();
     }
     let vtbl = *(il as *const *const *const core::ffi::c_void);
     let get_icon: unsafe extern "system" fn(*mut core::ffi::c_void, i32, u32, *mut HICON) -> i32 = std::mem::transmute(*vtbl.add(10));
@@ -1367,16 +1384,40 @@ unsafe fn extract_hires_icon(path: &[u16], scale: f32) -> isize {
     let mut hicon: HICON = null_mut();
     let hr = get_icon(il, fi.iIcon, 1, &mut hicon);
     release(il);
-    if hr != 0 || hicon.is_null() {
-        return 0;
-    }
-    let mut bmp: *mut GpBitmap = null_mut();
-    GdipCreateBitmapFromHICON(hicon, &mut bmp);
-    DestroyIcon(hicon);
-    bmp as isize
+    if hr != 0 { null_mut() } else { hicon }
 }
 
-unsafe fn ensure_icons() {
+fn icon_worker() -> &'static std::sync::mpsc::Sender<(isize, String, String, f32)> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(isize, String, String, f32)>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(isize, String, String, f32)>();
+        std::thread::spawn(move || unsafe {
+            winrust_common::set_background_io_thread();
+            let mut wbuf: Vec<u16> = Vec::with_capacity(260);
+            for (hwnd_val, p, src_path, scale) in rx {
+                let h = hwnd_val as HWND;
+                if h.is_null() || IsWindow(h) == 0 {
+                    continue;
+                }
+                wbuf.clear();
+                wbuf.extend(src_path.encode_utf16());
+                wbuf.push(0);
+                let hicon = extract_hires_hicon(&wbuf, scale);
+                let raw = Box::into_raw(Box::new((p, hicon as isize)));
+                if PostMessageW(h, WM_ICON_READY, raw as usize, 0) == 0 {
+                    let (_, hic) = *Box::from_raw(raw);
+                    if hic != 0 {
+                        DestroyIcon(hic as HICON);
+                    }
+                }
+            }
+        });
+        tx
+    })
+}
+
+unsafe fn ensure_icons(h: HWND) {
+    let mut queued: Vec<(String, String, f32)> = Vec::new();
     st(|s| {
         if s.icons.len() > 512 {
             for (_, i) in s.icons.drain() {
@@ -1384,15 +1425,16 @@ unsafe fn ensure_icons() {
                     GdipDisposeImage(i as _);
                 }
             }
+            s.icons_pending.clear();
+        }
+        for p in s.results.iter().skip(s.top).take(MAX_ROWS) {
+            if !s.icons.contains_key(p) && s.icons_pending.insert(p.clone()) {
+                queued.push((p.clone(), icon_path(p), s.scale));
+            }
         }
     });
-    let (scale, need): (f32, Vec<String>) = st(|s| (s.scale, s.results.iter().skip(s.top).take(MAX_ROWS).filter(|p| !s.icons.contains_key(*p)).cloned().collect()));
-    for p in need {
-        let path = wide(&icon_path(&p));
-        let bmp = extract_hires_icon(&path, scale);
-        st(|s| {
-            s.icons.insert(p, bmp);
-        });
+    for (p, src, scale) in queued {
+        let _ = icon_worker().send((h as isize, p, src, scale));
     }
 }
 
@@ -1408,7 +1450,7 @@ unsafe fn fix_alpha(bits: *mut u32, stride: i32, hgt: i32, r: RECT) {
 }
 
 unsafe fn paint(h: HWND) {
-    ensure_icons();
+    ensure_icons(h);
     let v = st(|s| View {
         scale: s.scale,
         fonts: s.fonts,
@@ -1502,20 +1544,36 @@ unsafe fn make_round_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut GpPath
 }
 
 unsafe fn round_rect(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb) {
+    use windows_sys::Win32::Graphics::GdiPlus::GdipSetSolidFillColor;
+    thread_local! {
+        static BR: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
     let path = make_round_path(x, y, w, h, r);
-    let mut b: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(argb(c), &mut b);
-    GdipFillPath(g, b as *mut GpBrush, path);
-    GdipDeleteBrush(b as *mut GpBrush);
+    let mut br = BR.get() as *mut GpSolidFill;
+    if br.is_null() {
+        GdipCreateSolidFill(argb(c), &mut br);
+        BR.set(br as isize);
+    } else {
+        GdipSetSolidFillColor(br, argb(c));
+    }
+    GdipFillPath(g, br as *mut GpBrush, path);
     GdipDeletePath(path);
 }
 
 unsafe fn stroke_round_rect(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb) {
+    use windows_sys::Win32::Graphics::GdiPlus::GdipSetPenColor;
+    thread_local! {
+        static PEN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
     let path = make_round_path(x, y, w, h, r);
-    let mut pen: *mut GpPen = null_mut();
-    GdipCreatePen1(argb(c), 1.0, UnitPixel, &mut pen);
+    let mut pen = PEN.get() as *mut GpPen;
+    if pen.is_null() {
+        GdipCreatePen1(argb(c), 1.0, UnitPixel, &mut pen);
+        PEN.set(pen as isize);
+    } else {
+        GdipSetPenColor(pen, argb(c));
+    }
     GdipDrawPath(g, pen, path);
-    GdipDeletePen(pen);
     GdipDeletePath(path);
 }
 
@@ -1672,14 +1730,12 @@ fn main() {
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("--autostart") {
-        use std::os::windows::process::CommandExt;
         let exe = std::env::current_exe().unwrap();
-        let ok = std::process::Command::new("reg")
-            .args(winrust_common::reg::user_args(&["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "rs-launcher", "/t", "REG_SZ", "/d", &format!("\"{}\"", exe.display()), "/f"]))
-            .creation_flags(0x0800_0000)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let ok = winrust_common::reg::set_str(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            Some("rs-launcher"),
+            &format!("\"{}\"", exe.display()),
+        );
         std::process::exit(if ok { 0 } else { 1 });
     }
     unsafe {

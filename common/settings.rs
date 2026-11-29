@@ -3,8 +3,8 @@ use std::{os::windows::process::CommandExt, process::{Command, Stdio}, thread::s
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM},
     UI::{
-        Input::KeyboardAndMouse::keybd_event,
-        WindowsAndMessaging::{EnumWindows, FindWindowExW, GetShellWindow, GetWindow, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow},
+        Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU},
+        WindowsAndMessaging::{EnumWindows, FindWindowExW, GetShellWindow, GetWindow, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindowAsync, SW_RESTORE},
     },
 };
 
@@ -57,6 +57,15 @@ fn find_core_window(pid: u32, mut f: impl FnMut(HWND) -> bool) -> bool {
     })
 }
 
+fn send_alt_tap() {
+    let mk = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    };
+    let inputs = [mk(0), mk(KEYEVENTF_KEYUP)];
+    unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+}
+
 fn raise() {
     let Some(sp) = proc::pids(SETTINGS).first().copied() else { return };
     find_core_window(sp, |c| unsafe {
@@ -64,9 +73,8 @@ fn raise() {
         if o.is_null() {
             o = c;
         }
-        keybd_event(0x12, 0, 0, 0);
-        keybd_event(0x12, 0, 2, 0);
-        ShowWindow(o, 9);
+        send_alt_tap();
+        ShowWindowAsync(o, SW_RESTORE);
         SetForegroundWindow(o);
         true
     });
@@ -173,10 +181,12 @@ fn run(uri: &str) {
     for _ in 0..2 {
         let _ = Command::new(r"C:\Windows\explorer.exe").arg(uri).status();
         wait(80, || !proc::pids(SETTINGS).is_empty());
-        sleep(Duration::from_secs(1));
+        wait(15, || proc::pids(SETTINGS).into_iter().any(showing));
         raise();
-        sleep(Duration::from_secs(3));
-        raise();
+        if !proc::pids(SETTINGS).into_iter().any(showing) {
+            wait(20, || proc::pids(SETTINGS).into_iter().any(showing));
+            raise();
+        }
         if !any_hung() {
             break;
         }

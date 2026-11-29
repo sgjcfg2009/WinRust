@@ -405,8 +405,8 @@ fn save(drive: char, sh: &RwLock<Shared>) {
 
 const SAVE_EVERY: Duration = Duration::from_secs(600);
 
-fn full_path(idx: &Index, drive: char, mut rec: u32) -> String {
-    let mut parts = Vec::new();
+fn full_path_into<'a>(idx: &'a Index, drive: char, mut rec: u32, parts: &mut Vec<&'a str>) -> String {
+    parts.clear();
     while let Some((parent, name)) = idx.get(rec) {
         parts.push(name);
         rec = parent;
@@ -414,8 +414,29 @@ fn full_path(idx: &Index, drive: char, mut rec: u32) -> String {
             break;
         }
     }
-    parts.reverse();
-    format!("{drive}:\\{}", parts.join("\\"))
+    let total_len = 3 + parts.iter().map(|s| s.len() + 1).sum::<usize>();
+    let mut out = String::with_capacity(total_len);
+    out.push(drive);
+    out.push_str(":\\");
+    for (i, part) in parts.iter().rev().enumerate() {
+        if i > 0 {
+            out.push('\\');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+fn classify_path(p: &str) -> (u8, u8) {
+    let tier = if ends_with_ci_ascii(p, ".lnk") {
+        if contains_ci(p, START_MENU) { 0 } else { 1 }
+    } else if ends_with_ci_ascii(p, ".exe") {
+        2
+    } else {
+        3
+    };
+    let junk = JUNK.iter().any(|j| contains_ci(p, j)) as u8;
+    (tier, junk)
 }
 
 fn contains_ci(name: &str, t: &str) -> bool {
@@ -464,24 +485,18 @@ fn query(idx: &Index, drive: char, terms: &[String], scope: Option<&str>) -> (Ve
         };
         Some((!(ends_with_ci_ascii(n, ".lnk") || ends_with_ci_ascii(n, ".exe")) as u8, rank, n.len(), rec))
     });
+    let mut parts = Vec::with_capacity(32);
     if let Some(prefix) = scope {
         let mut paths: Vec<(u8, u8, u8, usize, String)> = hits
             .into_iter()
             .filter_map(|(_, rank, _, f)| {
-                let p = full_path(idx, drive, f);
+                let p = full_path_into(idx, drive, f, &mut parts);
                 if p.len() < prefix.len() || !p.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()) {
                     if !p.to_lowercase().starts_with(prefix) {
                         return None;
                     }
                 }
-                let tier = if ends_with_ci_ascii(&p, ".lnk") {
-                    if contains_ci(&p, START_MENU) { 0 } else { 1 }
-                } else if ends_with_ci_ascii(&p, ".exe") {
-                    2
-                } else {
-                    3
-                };
-                let junk = JUNK.iter().any(|j| contains_ci(&p, j)) as u8;
+                let (tier, junk) = classify_path(&p);
                 Some((tier, rank, junk, p.len(), p))
             })
             .collect();
@@ -498,15 +513,8 @@ fn query(idx: &Index, drive: char, terms: &[String], scope: Option<&str>) -> (Ve
     let mut paths: Vec<(u8, u8, u8, usize, String)> = hits
         .into_iter()
         .map(|(_, rank, _, f)| {
-            let p = full_path(idx, drive, f);
-            let tier = if ends_with_ci_ascii(&p, ".lnk") {
-                if contains_ci(&p, START_MENU) { 0 } else { 1 }
-            } else if ends_with_ci_ascii(&p, ".exe") {
-                2
-            } else {
-                3
-            };
-            let junk = JUNK.iter().any(|j| contains_ci(&p, j)) as u8;
+            let p = full_path_into(idx, drive, f, &mut parts);
+            let (tier, junk) = classify_path(&p);
             (tier, rank, junk, p.len(), p)
         })
         .collect();

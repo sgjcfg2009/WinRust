@@ -197,6 +197,7 @@ enum Val {
     Other,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_val(ok: bool, out: &str) -> Val {
     if !ok {
         return Val::Missing;
@@ -208,8 +209,11 @@ fn parse_val(ok: bool, out: &str) -> Val {
 }
 
 fn reg_val(key: &str, value: &str) -> Val {
-    let (ok, out) = run("reg.exe", &["query", key, "/v", value]);
-    parse_val(ok, &out)
+    match winrust_common::reg::get_dword(key, value) {
+        Some(d) => Val::Dword(d),
+        None if winrust_common::reg::exists(key, Some(value)) => Val::Other,
+        None => Val::Missing,
+    }
 }
 
 fn undo_path(g: Group) -> PathBuf {
@@ -409,7 +413,7 @@ fn apply_regs(list: &[(&str, &str, u32, &str)], log: &mut Log) -> Result<u32, St
             Val::Missing => "-".into(),
         };
         log.line(&format!("reg|{key}|{value}|{old}"))?;
-        let ok = run("reg.exe", &["add", key, "/v", value, "/t", "REG_DWORD", "/d", &data.to_string(), "/f"]).0;
+        let ok = winrust_common::reg::set_dword(key, value, data);
         failed += !ok as u32;
         println!("{}  {value} = {data}", if ok { "done  " } else { "FAILED" });
     }
@@ -546,8 +550,12 @@ fn undo(g: Group) -> Result<(), String> {
         let mut it = line.splitn(4, '|');
         let ok = match (it.next(), it.next(), it.next(), it.next()) {
             (Some("svc"), Some(name), Some(mode), None) => run("sc.exe", &["config", name, "start=", mode]).0,
-            (Some("reg"), Some(key), Some(value), Some("-")) => run("reg.exe", &["delete", key, "/v", value, "/f"]).0 || reg_val(key, value) == Val::Missing,
-            (Some("reg"), Some(key), Some(value), Some(old)) => run("reg.exe", &["add", key, "/v", value, "/t", "REG_DWORD", "/d", old, "/f"]).0,
+            (Some("reg"), Some(key), Some(value), Some("-")) => winrust_common::reg::delete_value(key, Some(value)) || reg_val(key, value) == Val::Missing,
+            (Some("reg"), Some(key), Some(value), Some(old)) => old
+                .parse::<u32>()
+                .ok()
+                .or_else(|| old.strip_prefix("0x").and_then(|h| u32::from_str_radix(h, 16).ok()))
+                .is_some_and(|d| winrust_common::reg::set_dword(key, value, d)),
             (Some("task"), Some(name), None, None) => run("schtasks.exe", &["/change", "/tn", name, "/enable"]).0 || task_enabled(name).is_none(),
             (Some("newtask"), Some(name), None, None) => run("schtasks.exe", &["/delete", "/tn", name, "/f"]).0 || task_enabled(name).is_none(),
             (Some("mpx"), Some("path"), Some(p), None) => ps(&format!("Remove-MpPreference -ErrorAction Stop -ExclusionPath {}", psq(p))).0,

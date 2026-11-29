@@ -1,75 +1,49 @@
 use super::*;
 
-pub(crate) unsafe fn endpoint() -> Option<IAudioEndpointVolume> {
-    EP.with_borrow_mut(|e| {
-        if e.is_none() {
-            *e = (|| -> windows::core::Result<IAudioEndpointVolume> {
-                let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                en.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)
-            })()
-            .ok();
-        }
-        e.clone()
-    })
+pub(crate) const WM_STATUS_DONE: u32 = WM_APP + 21;
+
+enum StatusCmd {
+    Poll { wifi: bool },
+    SetVol(i32),
+    AddVol(i32),
+    ToggleMute,
+    ResetAudio,
 }
 
-pub(crate) unsafe fn read_volume() {
-    let v = endpoint().and_then(|e| Some(((e.GetMasterVolumeLevelScalar().ok()? * 100.0).round() as i32, e.GetMute().ok()?.as_bool())));
+unsafe fn query_endpoint_volume(ep: &mut Option<IAudioEndpointVolume>) -> Option<(i32, bool)> {
+    if ep.is_none() {
+        *ep = (|| -> windows::core::Result<IAudioEndpointVolume> {
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            en.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)
+        })()
+        .ok();
+    }
+    let v = ep.as_ref().and_then(|e| Some(((e.GetMasterVolumeLevelScalar().ok()? * 100.0).round() as i32, e.GetMute().ok()?.as_bool())));
     if v.is_none() {
-        EP.set(None);
+        *ep = None;
     }
-    VOL.set(v.unwrap_or((-1, false)));
+    v
 }
 
-pub(crate) unsafe fn set_volume(v: i32) {
-    if let Some(e) = endpoint() {
-        let _ = e.SetMasterVolumeLevelScalar(v.clamp(0, 100) as f32 / 100.0, null());
-        let _ = e.SetMute(false, null());
-        read_volume();
-    }
-}
-
-pub(crate) unsafe fn add_volume(delta: i32) {
-    if let Some(e) = endpoint() {
-        let v = (VOL.get().0.max(0) + delta).clamp(0, 100);
-        let _ = e.SetMasterVolumeLevelScalar(v as f32 / 100.0, null());
-        let _ = e.SetMute(false, null());
-        read_volume();
-    }
-}
-
-pub(crate) unsafe fn toggle_mute() {
-    if let Some(e) = endpoint() {
-        let _ = e.SetMute(!VOL.get().1, null());
-        read_volume();
-    }
-}
-
-thread_local! {
-    static WLAN: Cell<usize> = const { Cell::new(0) };
-}
-
-pub(crate) unsafe fn read_wifi() {
-    let mut h: HANDLE = WLAN.get() as HANDLE;
+unsafe fn query_wifi_and_inet(wlan: &mut HANDLE) -> (i32, bool) {
     let mut q = -1;
-    if h.is_null() {
+    if wlan.is_null() {
         let mut ver = 0u32;
-        if WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
-            h = null_mut();
+        if WlanOpenHandle(2, null(), &mut ver, wlan) != 0 {
+            *wlan = null_mut();
         }
-        WLAN.set(h as usize);
     }
-    if !h.is_null() {
+    if !wlan.is_null() {
         let mut list: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
-        if WlanEnumInterfaces(h, null(), &mut list) != 0 {
-            WlanCloseHandle(h, null());
-            WLAN.set(0);
+        if WlanEnumInterfaces(*wlan, null(), &mut list) != 0 {
+            WlanCloseHandle(*wlan, null());
+            *wlan = null_mut();
         } else {
             let l = &*list;
             for i in 0..l.dwNumberOfItems as usize {
                 let ifc = &*l.InterfaceInfo.as_ptr().add(i);
                 let (mut size, mut data) = (0u32, null_mut());
-                if ifc.isState == wlan_interface_state_connected && WlanQueryInterface(h, &ifc.InterfaceGuid, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0 {
+                if ifc.isState == wlan_interface_state_connected && WlanQueryInterface(*wlan, &ifc.InterfaceGuid, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0 {
                     q = (*(data as *const WLAN_CONNECTION_ATTRIBUTES)).wlanAssociationAttributes.wlanSignalQuality as i32;
                     WlanFreeMemory(data);
                 }
@@ -77,13 +51,119 @@ pub(crate) unsafe fn read_wifi() {
             WlanFreeMemory(list as *const _);
         }
     }
-    WIFI.set(q);
     use windows_sys::Win32::{NetworkManagement::IpHelper::GetNetworkConnectivityHint, Networking::WinSock::{NL_NETWORK_CONNECTIVITY_HINT, NetworkConnectivityLevelHintConstrainedInternetAccess, NetworkConnectivityLevelHintInternetAccess}};
     let mut hint: NL_NETWORK_CONNECTIVITY_HINT = zeroed();
-    INET.set(GetNetworkConnectivityHint(&mut hint) != 0 || {
+    let inet = GetNetworkConnectivityHint(&mut hint) != 0 || {
         let lvl = hint.ConnectivityLevel;
         lvl == NetworkConnectivityLevelHintInternetAccess || lvl == NetworkConnectivityLevelHintConstrainedInternetAccess
-    });
+    };
+    (q, inet)
+}
+
+fn status_worker() -> &'static std::sync::mpsc::Sender<StatusCmd> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<StatusCmd>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<StatusCmd>();
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let mut ep: Option<IAudioEndpointVolume> = None;
+            let mut wlan: HANDLE = null_mut();
+            let mut last_wifi = (-2i32, false);
+            while let Ok(cmd) = rx.recv() {
+                let mut need_wifi = matches!(cmd, StatusCmd::Poll { wifi: true });
+                let apply_cmd = |c: StatusCmd, ep: &mut Option<IAudioEndpointVolume>| {
+                    match c {
+                        StatusCmd::SetVol(v) => {
+                            if ep.is_none() {
+                                let _ = query_endpoint_volume(ep);
+                            }
+                            if let Some(e) = ep.as_ref() {
+                                let _ = e.SetMasterVolumeLevelScalar(v.clamp(0, 100) as f32 / 100.0, null());
+                                let _ = e.SetMute(false, null());
+                            }
+                            query_endpoint_volume(ep)
+                        }
+                        StatusCmd::AddVol(delta) => {
+                            let cur = query_endpoint_volume(ep).map_or(0, |x| x.0.max(0));
+                            let v = (cur + delta).clamp(0, 100);
+                            if let Some(e) = ep.as_ref() {
+                                let _ = e.SetMasterVolumeLevelScalar(v as f32 / 100.0, null());
+                                let _ = e.SetMute(false, null());
+                            }
+                            query_endpoint_volume(ep)
+                        }
+                        StatusCmd::ToggleMute => {
+                            if let Some((_v, m)) = query_endpoint_volume(ep) {
+                                if let Some(e) = ep.as_ref() {
+                                    let _ = e.SetMute(!m, null());
+                                }
+                            }
+                            query_endpoint_volume(ep)
+                        }
+                        StatusCmd::ResetAudio => {
+                            *ep = None;
+                            query_endpoint_volume(ep)
+                        }
+                        StatusCmd::Poll { .. } => query_endpoint_volume(ep),
+                    }
+                };
+                let mut vol_res = apply_cmd(cmd, &mut ep);
+                while let Ok(next) = rx.try_recv() {
+                    if matches!(next, StatusCmd::Poll { wifi: true }) {
+                        need_wifi = true;
+                    }
+                    vol_res = apply_cmd(next, &mut ep);
+                }
+                if need_wifi || last_wifi.0 == -2 {
+                    last_wifi = query_wifi_and_inet(&mut wlan);
+                }
+                let (v, muted) = vol_res.unwrap_or((-1, false));
+                let wp = ((v as i16 as u16) as usize) | ((muted as usize) << 16);
+                let lp = ((last_wifi.0 as i16 as u16) as isize) | ((last_wifi.1 as isize) << 16);
+                let bar = BAR.load(Relaxed) as HWND;
+                if !bar.is_null() {
+                    PostMessageW(bar, WM_STATUS_DONE, wp, lp);
+                }
+            }
+            if !wlan.is_null() {
+                WlanCloseHandle(wlan, null());
+            }
+            windows::Win32::System::Com::CoUninitialize();
+        });
+        tx
+    })
+}
+
+pub(crate) unsafe fn read_volume() {
+    let _ = status_worker().send(StatusCmd::Poll { wifi: false });
+}
+
+pub(crate) unsafe fn reset_audio() {
+    let _ = status_worker().send(StatusCmd::ResetAudio);
+}
+
+pub(crate) unsafe fn request_status(wifi: bool) {
+    let _ = status_worker().send(StatusCmd::Poll { wifi });
+}
+
+pub(crate) unsafe fn set_volume(v: i32) {
+    let clamped = v.clamp(0, 100);
+    VOL.set((clamped, false));
+    let _ = status_worker().send(StatusCmd::SetVol(clamped));
+}
+
+pub(crate) unsafe fn add_volume(delta: i32) {
+    let cur = VOL.get();
+    if cur.0 >= 0 {
+        VOL.set(((cur.0 + delta).clamp(0, 100), false));
+    }
+    let _ = status_worker().send(StatusCmd::AddVol(delta));
+}
+
+pub(crate) unsafe fn toggle_mute() {
+    let cur = VOL.get();
+    VOL.set((cur.0, !cur.1));
+    let _ = status_worker().send(StatusCmd::ToggleMute);
 }
 
 #[derive(Clone, Copy, PartialEq)]

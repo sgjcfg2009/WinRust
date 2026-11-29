@@ -231,6 +231,8 @@ fn main() {
         lay: None,
         last_click: None,
     };
+    let (bg_tx, bg_rx) = std::sync::mpsc::channel::<BgCmd>();
+    let sampling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let app = Rc::new(App {
         win,
         search,
@@ -238,7 +240,7 @@ fn main() {
         tray,
         _tray_icon: tray_icon,
         _icon_big: icon_big,
-        data: RefCell::new(Data::new(cfg.clone())),
+        data: RefCell::new(Data::new_ui(cfg.clone())),
         ui: RefCell::new(ui),
         fonts: RefCell::new(Fonts::new(scale)),
         scale: Cell::new(scale),
@@ -248,25 +250,94 @@ fn main() {
         mem_old_bmp: Cell::new(0),
         search_rect: Cell::new(R::new(0, 0, 0, 0)),
         last_tick: Cell::new(Instant::now()),
+        bg_tx,
+        sampling: sampling.clone(),
     });
     if let Some(sh) = app.search.handle.hwnd() {
         unsafe { SendMessageW(sh, WM_SETFONT, app.fonts.borrow().get(Font::Ui) as usize, 1) };
     }
     app.apply_theme();
-    {
-        let mut d = app.data.borrow_mut();
-        if page == Page::Startup {
-            d.load_startup();
-        }
-    }
-    app.tick();
 
     let Some(hwnd) = app.win.handle.hwnd() else { return };
+    {
+        let hw_val = hwnd as isize;
+        let bg_cfg = cfg.clone();
+        let bg_sampling = sampling.clone();
+        let want_startup = page == Page::Startup;
+        std::thread::spawn(move || {
+            winrust_common::set_background_io_thread();
+            let mut bg_data = Data::new(bg_cfg);
+            if want_startup {
+                let list = Box::into_raw(Box::new(startup::list()));
+                unsafe {
+                    if PostMessageW(hw_val as _, WM_STARTUP_DONE, list as usize, 0) == 0 {
+                        drop(Box::from_raw(list));
+                    }
+                }
+            }
+            while let Ok(mut cmd) = bg_rx.recv() {
+                let mut do_startup = matches!(cmd, BgCmd::LoadStartup);
+                let mut sample_args: Option<(bool, bool, bool)> = match cmd {
+                    BgCmd::Sample { want_gpu_temp, gpu_temp_always, want_etw } => Some((want_gpu_temp, gpu_temp_always, want_etw)),
+                    BgCmd::Stop => break,
+                    BgCmd::LoadStartup => None,
+                };
+                while let Ok(newer) = bg_rx.try_recv() {
+                    match newer {
+                        BgCmd::Stop => {
+                            if let Some(s) = bg_data.etw.take() { crate::net::stop(s); }
+                            return;
+                        }
+                        BgCmd::LoadStartup => do_startup = true,
+                        BgCmd::Sample { want_gpu_temp, gpu_temp_always, want_etw } => {
+                            sample_args = Some((want_gpu_temp, gpu_temp_always, want_etw));
+                        }
+                    }
+                }
+                if do_startup {
+                    let list = Box::into_raw(Box::new(startup::list()));
+                    unsafe {
+                        if PostMessageW(hw_val as _, WM_STARTUP_DONE, list as usize, 0) == 0 {
+                            drop(Box::from_raw(list));
+                        }
+                    }
+                }
+                if let Some((want_gpu, always_gpu, want_etw)) = sample_args {
+                    bg_data.sync_etw(want_etw);
+                    bg_data.want_gpu_temp = want_gpu;
+                    bg_data.cfg.gpu_temp_always = always_gpu;
+                    bg_data.refresh();
+                    bg_sampling.store(false, std::sync::atomic::Ordering::Release);
+                    let snap = Box::into_raw(Box::new(bg_data.snapshot()));
+                    unsafe {
+                        if PostMessageW(hw_val as _, WM_SAMPLE_DONE, snap as usize, 0) == 0 {
+                            drop(Box::from_raw(snap));
+                        }
+                    }
+                }
+                let _ = &mut cmd;
+            }
+            if let Some(s) = bg_data.etw.take() {
+                crate::net::stop(s);
+            }
+        });
+    }
+    app.tick();
     unsafe { RegisterHotKey(hwnd, 1, (MOD_CONTROL | MOD_ALT) as u32, b'T' as u32) };
 
     let a = app.clone();
     let _raw = nwg::bind_raw_event_handler(&app.win.handle, 0x10000, move |hwnd, msg, w, l| -> Option<isize> {
         match msg {
+            WM_SAMPLE_DONE => {
+                let snap = unsafe { Box::from_raw(w as *mut DataSnap) };
+                a.apply_sample(snap);
+                Some(0)
+            }
+            WM_STARTUP_DONE => {
+                let list = unsafe { Box::from_raw(w as *mut Vec<startup::Item>) };
+                a.apply_startup(*list);
+                Some(0)
+            }
             WM_PAINT => {
                 a.paint(hwnd);
                 Some(0)

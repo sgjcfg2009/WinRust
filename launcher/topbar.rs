@@ -47,17 +47,19 @@ pub(crate) fn bar_install() -> Result<(), String> {
     write_payload("topbar.exe", &dst)?;
     write_payload("reshell.exe", &rsh)?;
     if logon_task("reshell", &rsh) {
-        let _ = run("reg", &["delete", RUN_KEY, "/v", "reshell", "/f"]);
-    } else {
-        run("reg", &["add", RUN_KEY, "/v", "reshell", "/t", "REG_SZ", "/d", &format!("\"{}\"", rsh.display()), "/f"])?;
+        winrust_common::reg::delete_value(RUN_KEY, Some("reshell"));
+    } else if !winrust_common::reg::set_str(RUN_KEY, Some("reshell"), &format!("\"{}\"", rsh.display())) {
+        return Err(format!("{RUN_KEY}: failed to register reshell"));
     }
     let _ = winrust_common::launch::program(&rsh.to_string_lossy());
     run(dst.to_str().unwrap(), &["--restore"])?;
     if register_logon_task("topbar", &dst, "", true).is_ok() && run("schtasks", &["/run", "/tn", "topbar"]).is_ok() {
-        let _ = run("reg", &["delete", RUN_KEY, "/v", "topbar", "/f"]);
+        winrust_common::reg::delete_value(RUN_KEY, Some("topbar"));
     } else {
         WARN.lock().unwrap_or_else(|e| e.into_inner()).push("topbar task was not created: it starts via Run, without administrator rights".into());
-        run("reg", &["add", RUN_KEY, "/v", "topbar", "/t", "REG_SZ", "/d", &format!("\"{}\"", dst.display()), "/f"])?;
+        if !winrust_common::reg::set_str(RUN_KEY, Some("topbar"), &format!("\"{}\"", dst.display())) {
+            return Err(format!("{RUN_KEY}: failed to register topbar"));
+        }
         let _ = winrust_common::launch::program(&dst.to_string_lossy());
     }
     soft("PowerShell profile was not written", profile_install());
@@ -65,8 +67,8 @@ pub(crate) fn bar_install() -> Result<(), String> {
 }
 
 pub(crate) fn bar_uninstall() -> Result<(), String> {
-    let _ = run("reg", &["delete", RUN_KEY, "/v", "topbar", "/f"]);
-    let _ = run("reg", &["delete", RUN_KEY, "/v", "reshell", "/f"]);
+    winrust_common::reg::delete_value(RUN_KEY, Some("topbar"));
+    winrust_common::reg::delete_value(RUN_KEY, Some("reshell"));
     stop_and_delete_task("topbar");
     stop_and_delete_task("reshell");
     kill_procs(&["reshell.exe"]);

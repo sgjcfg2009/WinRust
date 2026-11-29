@@ -130,7 +130,6 @@ struct App {
     arr: Option<ArrDrag>,
     layout: Vec<display::Mon>,
     armed: Option<String>,
-    apps: Option<Vec<ext::App>>,
 }
 
 struct ArrDrag {
@@ -447,20 +446,19 @@ fn wifi_note(n: &wifi::Net) -> String {
     }
 }
 
-fn network_rows() -> Vec<Row> {
+fn network_rows(expanded: Option<&str>) -> (Vec<Row>, Option<(bool, bool)>) {
     let mut rows = vec![];
     let adapters = net::adapters();
     if !adapters.is_empty() {
         rows.push(Row::Header("Connections".into()));
     }
     for a in adapters {
-        let open = EXPANDED.with_borrow(|e| e.as_deref() == Some(a.name.as_str()));
+        let open = expanded == Some(a.name.as_str());
         let details = if open { a.details() } else { vec![] };
         rows.push(Row::Adapter(a, open));
         rows.extend(details.into_iter().map(|(l, v)| Row::Info(l, v)));
     }
     let radio = wifi::radio();
-    RADIO.set(radio);
     if let Some((_, hw)) = radio {
         rows.push(Row::Header("Wi-Fi".into()));
         let label = if hw { "Wi-Fi".into() } else { "Wi-Fi is off by the hardware switch".into() };
@@ -486,7 +484,7 @@ fn network_rows() -> Vec<Row> {
     rows.push(toggle_row("Use a proxy server", ext::INET, "ProxyEnable", 1, 0));
     rows.push(Row::Cycle("Proxy address".into(), ext::proxy_text, Op::Proxy));
     rows.push(Row::Cycle("Setup script (PAC)".into(), ext::pac_text, Op::Pac));
-    rows
+    (rows, radio)
 }
 
 fn toggle_row(label: &str, key: &'static str, name: &'static str, on_when: u32, default: u32) -> Row {
@@ -614,15 +612,15 @@ fn wu_rows() -> Vec<Row> {
     rows
 }
 
-fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
+fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>, expanded: Option<&str>) -> Option<(Vec<Row>, Option<(bool, bool)>)> {
     match page {
-        0 => Some(display_rows()),
-        1 => Some(sound_rows()),
-        2 => Some(power_rows()),
-        NET_PAGE => Some(network_rows()),
-        BT_PAGE => Some(bt_rows()),
-        APPS_PAGE => Some(apps_rows(apps.get_or_insert_with(ext::programs))),
-        WU_PAGE => Some(wu_rows()),
+        0 => Some((display_rows(), None)),
+        1 => Some((sound_rows(), None)),
+        2 => Some((power_rows(), None)),
+        NET_PAGE => Some(network_rows(expanded)),
+        BT_PAGE => Some((bt_rows(), None)),
+        APPS_PAGE => Some((apps_rows(apps.get_or_insert_with(ext::programs)), None)),
+        WU_PAGE => Some((wu_rows(), None)),
         _ => None,
     }
 }
@@ -711,6 +709,10 @@ const ICONS: [(&str, u32); 9] = [
     ("\u{E946}", rgb(142, 142, 147)),
 ];
 
+thread_local! {
+    static SHAPE_BRUSH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
     use windows_sys::Win32::Graphics::GdiPlus::*;
     unsafe {
@@ -728,6 +730,14 @@ unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
         }
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
         GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+        let argb = 0xFF00_0000 | (color & 255) << 16 | (color >> 8 & 255) << 8 | (color >> 16 & 255);
+        let mut br = SHAPE_BRUSH.get() as *mut GpSolidFill;
+        if br.is_null() {
+            GdipCreateSolidFill(argb, &mut br);
+            SHAPE_BRUSH.set(br as usize);
+        } else {
+            GdipSetSolidFillColor(br, argb);
+        }
         let (x, y, w, h) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
         let d = (d as f32).min(w).min(h);
         let mut path = null_mut();
@@ -737,10 +747,7 @@ unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
         GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
         GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
         GdipClosePathFigure(path);
-        let mut br = null_mut();
-        GdipCreateSolidFill(0xFF00_0000 | (color & 255) << 16 | (color >> 8 & 255) << 8 | (color >> 16 & 255), &mut br);
         GdipFillPath(g, br as *mut GpBrush, path);
-        GdipDeleteBrush(br as *mut GpBrush);
         GdipDeletePath(path);
         GdipDeleteGraphics(g);
     }
@@ -1251,8 +1258,78 @@ unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
 }
 
 static MAIN: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static PAGE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const WM_NOTE: u32 = 0x8000 + 3;
 const WM_REFRESH: u32 = 0x8000 + 4;
+const WM_PAGE_DATA: u32 = 0x8000 + 5;
+
+struct PageReq {
+    seq: u64,
+    page: usize,
+    expanded: Option<String>,
+    reset_apps: bool,
+    scan_wifi: bool,
+}
+
+struct PageSnap {
+    seq: u64,
+    page: usize,
+    rows: Option<Vec<Row>>,
+    layout: Option<Vec<display::Mon>>,
+    radio: Option<(bool, bool)>,
+}
+
+fn page_worker() -> &'static std::sync::mpsc::Sender<PageReq> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<PageReq>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PageReq>();
+        std::thread::spawn(move || {
+            let co_ok = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).is_ok() };
+            let mut apps: Option<Vec<ext::App>> = None;
+            while let Ok(mut req) = rx.recv() {
+                let mut reset_apps = req.reset_apps;
+                let mut scan_wifi = req.scan_wifi;
+                while let Ok(newer) = rx.try_recv() {
+                    reset_apps |= newer.reset_apps;
+                    scan_wifi |= newer.scan_wifi;
+                    req = newer;
+                }
+                if reset_apps {
+                    apps = None;
+                }
+                if req.seq != PAGE_GEN.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+                if scan_wifi && req.page == NET_PAGE {
+                    wifi::scan();
+                }
+                let dyn_res = dynamic(req.page, &mut apps, req.expanded.as_deref());
+                let (rows, radio) = match dyn_res {
+                    Some((r, rd)) => (Some(r), rd),
+                    None => (None, None),
+                };
+                let layout = (req.page == 0).then(display::layout);
+                let hwnd = MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND;
+                if !hwnd.is_null() && req.seq == PAGE_GEN.load(std::sync::atomic::Ordering::Relaxed) {
+                    let b = Box::into_raw(Box::new(PageSnap { seq: req.seq, page: req.page, rows, layout, radio }));
+                    if unsafe { PostMessageW(hwnd, WM_PAGE_DATA, 0, b as isize) } == 0 {
+                        drop(unsafe { Box::from_raw(b) });
+                    }
+                }
+            }
+            if co_ok {
+                unsafe { windows::Win32::System::Com::CoUninitialize() };
+            }
+        });
+        tx
+    })
+}
+
+fn request_page(page: usize, reset_apps: bool, scan_wifi: bool) {
+    let seq = PAGE_GEN.load(std::sync::atomic::Ordering::Relaxed);
+    let expanded = EXPANDED.with_borrow(|e| e.clone());
+    let _ = page_worker().send(PageReq { seq, page, expanded, reset_apps, scan_wifi });
+}
 
 fn ping() {
     unsafe { PostMessageW(MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND, WM_REFRESH, 0, 0) };
@@ -1266,38 +1343,22 @@ fn note(s: String) {
 }
 
 unsafe fn refresh_page(hwnd: HWND) {
-    unsafe {
-        let (page, busy, mut apps) = APP.with_borrow_mut(|a| (a.page, a.pick.is_some() || a.drag.is_some() || a.arr.is_some(), a.apps.take()));
-        let (rows, layout) = if busy { (None, None) } else { (dynamic(page, &mut apps), (page == 0).then(display::layout)) };
-        APP.with_borrow_mut(|a| {
-            a.apps = apps;
-            if let Some(l) = layout {
-                a.layout = l;
-            }
-            if let Some(rows) = rows {
-                if let Some(p) = a.pages.get_mut(page) {
-                    p.rows = rows;
-                }
-                a.hover = a.hover.filter(|&i| a.pages.get(a.page).is_some_and(|p| i < p.rows.len()));
-            }
-        });
-        clamp_scroll(hwnd, 0);
-        InvalidateRect(hwnd, null(), 0);
+    let (page, busy) = APP.with_borrow(|a| (a.page, a.pick.is_some() || a.drag.is_some() || a.arr.is_some()));
+    if !busy {
+        request_page(page, false, false);
     }
+    unsafe { InvalidateRect(hwnd, null(), 0) };
 }
 
 unsafe fn goto(hwnd: HWND, i: usize) {
     unsafe {
         close_prompt(hwnd);
+        PAGE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         APP.with_borrow_mut(|a| {
             (a.pick, a.armed) = (None, None);
             (a.page, a.scroll, a.hover) = (i, 0, None);
-            if i == APPS_PAGE {
-                a.apps = None;
-            }
         });
         match i {
-            NET_PAGE => wifi::scan(),
             BT_PAGE => bt::refresh(ping),
             2 => {
                 if ext::TEMP_BYTES.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX {
@@ -1306,7 +1367,9 @@ unsafe fn goto(hwnd: HWND, i: usize) {
             }
             _ => {}
         }
-        refresh_page(hwnd);
+        request_page(i, i == APPS_PAGE, i == NET_PAGE);
+        clamp_scroll(hwnd, 0);
+        InvalidateRect(hwnd, null(), 0);
     }
 }
 
@@ -1762,6 +1825,31 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 refresh_page(hwnd);
                 0
             }
+            WM_PAGE_DATA => {
+                let snap = *Box::from_raw(lp as *mut PageSnap);
+                let busy = APP.with_borrow(|a| a.pick.is_some() || a.drag.is_some() || a.arr.is_some());
+                if snap.seq == PAGE_GEN.load(std::sync::atomic::Ordering::Relaxed) && !busy {
+                    if let Some(radio) = snap.radio {
+                        RADIO.set(Some(radio));
+                    } else if snap.page == NET_PAGE {
+                        RADIO.set(None);
+                    }
+                    APP.with_borrow_mut(|a| {
+                        if let Some(l) = snap.layout {
+                            a.layout = l;
+                        }
+                        if let Some(rows) = snap.rows {
+                            if let Some(p) = a.pages.get_mut(snap.page) {
+                                p.rows = rows;
+                            }
+                            a.hover = a.hover.filter(|&i| a.pages.get(a.page).is_some_and(|p| i < p.rows.len()));
+                        }
+                    });
+                    clamp_scroll(hwnd, 0);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
             WM_TIMER if wp == 3 => {
                 KillTimer(hwnd, 3);
                 if let Some((ssid, ..)) = APP.with_borrow_mut(|a| a.connecting.take()) {
@@ -1795,18 +1883,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER if wp == 2 => {
                 if IsIconic(hwnd) == 0 {
-                    let (page, n) = APP.with_borrow_mut(|a| {
+                    let (page, n, busy) = APP.with_borrow_mut(|a| {
                         a.ticks += 1;
-                        (a.page, a.ticks)
+                        (a.page, a.ticks, a.pick.is_some() || a.drag.is_some() || a.arr.is_some())
                     });
-                    if page == NET_PAGE && n % 8 == 0 {
-                        wifi::scan();
-                    }
                     if page == BT_PAGE {
                         bt::refresh(ping);
                     }
-                    if matches!(page, 0..=4 | 6) {
-                        refresh_page(hwnd);
+                    if matches!(page, 0..=4 | 6) && !busy {
+                        request_page(page, false, page == NET_PAGE && n % 8 == 0);
                     }
                 }
                 0

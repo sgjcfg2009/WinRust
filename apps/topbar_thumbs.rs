@@ -51,27 +51,91 @@ pub(crate) fn card_at(rects: &[RECT], x: i32, y: i32) -> Option<usize> {
 
 thread_local! {
     static CARD_ICONS: RefCell<HashMap<usize, Vec<HICON>>> = RefCell::new(HashMap::new());
+    static CARD_KEY_ICONS: RefCell<HashMap<(String, i32), HICON>> = RefCell::new(HashMap::new());
+    static CARD_HWND_ICONS: RefCell<HashMap<usize, (u32, i32, u64, HICON)>> = RefCell::new(HashMap::new());
+}
+
+unsafe fn cached_key_icon(key: String, px: i32, make: impl FnOnce() -> HICON) -> HICON {
+    if let Some(ic) = CARD_KEY_ICONS.with_borrow(|m| m.get(&(key.clone(), px)).copied()) {
+        return CopyIcon(ic);
+    }
+    let ic = make();
+    if !ic.is_null() {
+        CARD_KEY_ICONS.with_borrow_mut(|m| {
+            if m.len() > 128 {
+                for (_, old) in m.drain() {
+                    if !old.is_null() {
+                        DestroyIcon(old);
+                    }
+                }
+            }
+            m.insert((key, px), CopyIcon(ic));
+        });
+    }
+    ic
 }
 
 unsafe fn load_card_icon(w: HWND) -> HICON {
-    let window_icon = window_own_icon(w);
-    if !window_icon.is_null() {
-        return CopyIcon(window_icon);
-    }
-    let aumid = win_aumid(w);
-    if !aumid.is_empty() {
-        let ic = aumid_icon(&aumid, sc(48));
-        if !ic.is_null() {
-            return ic;
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(w, &mut pid);
+    let px = sc(48);
+    let now = now_ms();
+    if let Some(cached) = CARD_HWND_ICONS.with_borrow(|m| {
+        m.get(&(w as usize))
+            .filter(|e| e.0 == pid && e.1 == px && now.saturating_sub(e.2) < 10_000)
+            .map(|e| CopyIcon(e.3))
+    }) {
+        if !cached.is_null() {
+            return cached;
         }
     }
-    let exe = exe_of(w);
-    let shell_icon = if exe.is_empty() || is_host(&exe) { null_mut() } else { item_icon(&exe, sc(48)) };
-    if !shell_icon.is_null() {
-        return shell_icon;
+    let window_icon = window_own_icon(w);
+    let ic = if !window_icon.is_null() {
+        CopyIcon(window_icon)
+    } else {
+        let aumid = win_aumid(w);
+        if !aumid.is_empty() {
+            let ic = cached_key_icon(format!("aumid:{aumid}"), px, || aumid_icon(&aumid, px));
+            if !ic.is_null() {
+                ic
+            } else {
+                let fallback = icon_of(w);
+                if fallback.is_null() { null_mut() } else { CopyIcon(fallback) }
+            }
+        } else {
+            let exe = exe_of(w);
+            let shell_icon = if exe.is_empty() || is_host(&exe) {
+                null_mut()
+            } else {
+                cached_key_icon(exe.clone(), px, || item_icon(&exe, px))
+            };
+            if !shell_icon.is_null() {
+                shell_icon
+            } else {
+                let fallback = icon_of(w);
+                if fallback.is_null() { null_mut() } else { CopyIcon(fallback) }
+            }
+        }
+    };
+    if !ic.is_null() {
+        CARD_HWND_ICONS.with_borrow_mut(|m| {
+            if m.len() > 256 {
+                m.retain(|&hw, &mut (_, _, _, old)| {
+                    let keep = IsWindow(hw as HWND) != 0;
+                    if !keep && !old.is_null() {
+                        DestroyIcon(old);
+                    }
+                    keep
+                });
+            }
+            if let Some((_, _, _, old)) = m.insert(w as usize, (pid, px, now, CopyIcon(ic))) {
+                if !old.is_null() {
+                    DestroyIcon(old);
+                }
+            }
+        });
     }
-    let fallback = icon_of(w);
-    if fallback.is_null() { null_mut() } else { CopyIcon(fallback) }
+    ic
 }
 
 pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<isize> {
@@ -253,7 +317,7 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
             } else {
                 hide_preview();
                 if IsIconic(w) != 0 {
-                    ShowWindow(w, SW_RESTORE);
+                    ShowWindowAsync(w, SW_RESTORE);
                 }
                 force_fg(w);
             }

@@ -23,7 +23,7 @@ pub struct Proc {
     pub user: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Series {
     pub cpu: VecDeque<f32>,
     pub mem: VecDeque<f32>,
@@ -36,7 +36,7 @@ pub fn push(q: &mut VecDeque<f32>, v: f32) {
     q.push_back(v);
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct GpuSeries {
     pub g3d: VecDeque<f32>,
     pub genc: VecDeque<f32>,
@@ -44,6 +44,7 @@ pub struct GpuSeries {
     pub ded: VecDeque<f32>,
 }
 
+#[derive(Clone)]
 pub struct GpuState {
     pub adapter: gpu::Adapter,
     pub reg: hw::GpuReg,
@@ -54,6 +55,7 @@ pub struct GpuState {
     pub series: GpuSeries,
 }
 
+#[derive(Clone)]
 pub struct DiskState {
     pub number: u32,
     pub letters: String,
@@ -68,6 +70,7 @@ pub struct DiskState {
     pub s_wr: VecDeque<f32>,
 }
 
+#[derive(Clone)]
 pub struct NicState {
     pub name: String,
     pub rx: f64,
@@ -75,6 +78,24 @@ pub struct NicState {
     pub bw: f64,
     pub s_rx: VecDeque<f32>,
     pub s_tx: VecDeque<f32>,
+}
+
+pub struct DataSnap {
+    pub procs: Vec<Proc>,
+    pub svcs: Vec<sys::Svc>,
+    pub svc_pids: HashMap<u32, Vec<String>>,
+    pub series: Series,
+    pub net: HashMap<u32, f64>,
+    pub sample: perf::Sample,
+    pub sysinfo: perf::SysInfo,
+    pub meminfo: perf::MemInfo,
+    pub cpu_total: f32,
+    pub mem_pct: f32,
+    pub ticks: u32,
+    pub gpus: Vec<GpuState>,
+    pub disks: Vec<DiskState>,
+    pub nics: Vec<NicState>,
+    pub cur_pids: std::collections::HashSet<u32>,
 }
 
 pub struct Data {
@@ -118,7 +139,7 @@ pub fn group_key(name: &str) -> String {
 impl Data {
     pub fn new(cfg: store::Settings) -> Data {
         let is_admin = sys::is_admin();
-        let mut d = Data::new_inner(cfg, is_admin);
+        let mut d = Data::new_inner(cfg, is_admin, true);
         d.gpus = gpu::adapters()
             .into_iter()
             .map(|a| GpuState { reg: hw::gpu_registry(&a.name), adapter: a, util: 0.0, ded_used: 0, shr_used: 0, temp: None, series: GpuSeries::default() })
@@ -126,14 +147,26 @@ impl Data {
         d
     }
 
-    fn new_inner(cfg: store::Settings, is_admin: bool) -> Data {
-        let sys = match System::new() {
+    pub fn new_ui(cfg: store::Settings) -> Data {
+        let is_admin = sys::is_admin();
+        Data::new_inner(cfg, is_admin, false)
+    }
+
+    fn new_inner(cfg: store::Settings, is_admin: bool, with_collectors: bool) -> Data {
+        let sys = match if with_collectors {
+            System::new()
+        } else {
+            System::new_with_specifics(sysinfo::RefreshKind::nothing())
+        } {
             Ok(s) => s,
             Err(_) => {
                 sys::start_real_taskmgr("", true);
                 std::process::exit(1);
             }
         };
+        let etw = if with_collectors && is_admin && cfg.etw { net::start() } else { None };
+        let perf = if with_collectors { perf::Perf::new() } else { None };
+        let sysinfo = if with_collectors { perf::static_info() } else { Default::default() };
         Data {
             sys,
             procs: vec![],
@@ -143,12 +176,12 @@ impl Data {
             svc_pids: HashMap::new(),
             startup: vec![],
             series: Series::default(),
-            etw: if is_admin && cfg.etw { net::start() } else { None },
+            etw,
             cfg,
             net: HashMap::new(),
-            perf: perf::Perf::new(),
+            perf,
             sample: perf::Sample::default(),
-            sysinfo: perf::static_info(),
+            sysinfo,
             meminfo: perf::MemInfo::default(),
             res: ResCache::new(),
             cpu_total: 0.0,
@@ -158,7 +191,7 @@ impl Data {
             is_admin,
             efficiency: Default::default(),
             suspended: Default::default(),
-            hw_mem: hw::memory_hw(),
+            hw_mem: if with_collectors { hw::memory_hw() } else { hw::MemHw::default() },
             gpus: vec![],
             disks: vec![],
             nics: vec![],
@@ -169,8 +202,59 @@ impl Data {
         }
     }
 
-    pub fn load_startup(&mut self) {
-        self.startup = startup::list();
+    pub fn sync_etw(&mut self, want_etw: bool) -> bool {
+        if !self.is_admin {
+            return false;
+        }
+        if want_etw && self.etw.is_none() {
+            self.etw = net::start();
+        } else if !want_etw {
+            if let Some(s) = self.etw.take() {
+                net::stop(s);
+            }
+            self.net.clear();
+        }
+        self.cfg.etw = self.etw.is_some();
+        self.etw.is_some()
+    }
+
+    pub fn snapshot(&self) -> DataSnap {
+        DataSnap {
+            procs: self.procs.clone(),
+            svcs: self.svcs.clone(),
+            svc_pids: self.svc_pids.clone(),
+            series: self.series.clone(),
+            net: self.net.clone(),
+            sample: self.sample.clone(),
+            sysinfo: self.sysinfo.clone(),
+            meminfo: self.meminfo,
+            cpu_total: self.cpu_total,
+            mem_pct: self.mem_pct,
+            ticks: self.ticks,
+            gpus: self.gpus.clone(),
+            disks: self.disks.clone(),
+            nics: self.nics.clone(),
+            cur_pids: self.cur.keys().copied().collect(),
+        }
+    }
+
+    pub fn apply_snap(&mut self, s: DataSnap) {
+        self.procs = s.procs;
+        self.svcs = s.svcs;
+        self.svc_pids = s.svc_pids;
+        self.series = s.series;
+        self.net = s.net;
+        self.sample = s.sample;
+        self.sysinfo = s.sysinfo;
+        self.meminfo = s.meminfo;
+        self.cpu_total = s.cpu_total;
+        self.mem_pct = s.mem_pct;
+        self.ticks = s.ticks;
+        self.gpus = s.gpus;
+        self.disks = s.disks;
+        self.nics = s.nics;
+        self.efficiency.retain(|p| s.cur_pids.contains(p));
+        self.suspended.retain(|p| s.cur_pids.contains(p));
     }
 
     pub fn refresh(&mut self) {
@@ -322,7 +406,11 @@ impl Data {
 }
 
 pub fn process_cmd(d: &Data, pid: u32) -> String {
-    d.sys.process(Pid::from_u32(pid)).map(|p| p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")).unwrap_or_default()
+    let cached = d.sys.process(Pid::from_u32(pid)).map(|p| p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    if !cached.is_empty() {
+        return cached;
+    }
+    winrust_common::proc::cmdline(pid).unwrap_or_default()
 }
 
 #[cfg(test)]

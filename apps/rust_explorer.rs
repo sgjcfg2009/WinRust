@@ -80,10 +80,12 @@ fn desk_bottom() -> i32 {
 }
 const THUMB: i32 = 96;
 const WM_THUMB: u32 = WM_APP + 2;
+const WM_ICON: u32 = WM_APP + 23;
 const WM_SEARCH_DONE: u32 = WM_APP + 22;
 static GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SEARCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf)>> = std::sync::OnceLock::new();
+static ICON_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf, bool)>> = std::sync::OnceLock::new();
 const WM_GO: u32 = WM_APP + 1;
 static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static DESK_FONT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -845,6 +847,9 @@ unsafe fn more_menu(h: HWND) {
 fn start_target() -> (PathBuf, Option<String>) {
     let mut a = env::args().skip(1);
     let mut p = a.next().unwrap_or_default();
+    if let Some(known) = resolve_known_shell_target(&p) {
+        return (known, None);
+    }
     let pl = p.to_lowercase();
     let select_mode = pl.starts_with("/select,") || pl.starts_with("--select");
     if select_mode {
@@ -910,14 +915,60 @@ fn wstr(p: *const u16) -> String {
 
 pub fn cur_dir() -> PathBuf { ST.with_borrow(|st| st.dir.clone()) }
 
-fn icon_of(p: &PathBuf, dir: bool) -> i32 {
-    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let own = !dir && matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "scr");
+fn is_own_icon_ext(p: &Path, dir: bool) -> bool {
+    !dir && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("exe")
+            || e.eq_ignore_ascii_case("lnk")
+            || e.eq_ignore_ascii_case("ico")
+            || e.eq_ignore_ascii_case("url")
+            || e.eq_ignore_ascii_case("scr")
+    })
+}
+
+fn icon_of_with_mode(p: &Path, dir: bool, disk_lookup: bool) -> i32 {
+    let own = disk_lookup && is_own_icon_ext(p, dir);
     let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
     let attr = if dir { 0x10 } else { 0x80 };
     let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | if own { 0 } else { SHGFI_USEFILEATTRIBUTES };
     unsafe { SHGetFileInfoW(w(&p.to_string_lossy()).as_ptr(), attr, &mut fi, size_of::<SHFILEINFOW>() as u32, flags) };
     fi.iIcon
+}
+
+fn icon_of(p: &Path, dir: bool) -> i32 {
+    icon_of_with_mode(p, dir, true)
+}
+
+fn start_icons(main: isize) -> std::sync::mpsc::Sender<(u32, usize, PathBuf, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel::<(u32, usize, PathBuf, bool)>();
+    std::thread::spawn(move || unsafe {
+        winrust_common::set_background_io_thread();
+        let co_ok = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).is_ok();
+        let mut wbuf: Vec<u16> = Vec::with_capacity(260);
+        for (era, row, p, dir) in rx {
+            if era != GEN.load(Relaxed) {
+                continue;
+            }
+            wbuf.clear();
+            use std::os::windows::ffi::OsStrExt;
+            wbuf.extend(p.as_os_str().encode_wide());
+            wbuf.push(0);
+            let mut fi: SHFILEINFOW = std::mem::zeroed();
+            let attr = if dir { 0x10 } else { 0x80 };
+            SHGetFileInfoW(wbuf.as_ptr(), attr, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+            let ic = fi.iIcon;
+            if era != GEN.load(Relaxed) {
+                continue;
+            }
+            let payload = Box::into_raw(Box::new((era, row, ic)));
+            if PostMessageW(main as HWND, WM_ICON, payload as usize, 0) == 0 {
+                drop(Box::from_raw(payload));
+            }
+        }
+        if co_ok {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+    });
+    tx
 }
 
 fn shown_name(name: &str, desktop: bool) -> String {
@@ -1163,9 +1214,6 @@ fn search_apply(h: HWND, q: &str, rows: Vec<Row>, more: &str, indexed: bool) {
 fn search(h: HWND, q: &str) {
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
     let dir = cur_dir();
-    let mut rows = vec![];
-    let mut more = String::new();
-    let mut indexed = false;
     let is_pc = dir == Path::new(THIS_PC_KEY);
     let drives: Vec<char> = if is_pc {
         let mask = unsafe { GetLogicalDrives() };
@@ -1190,32 +1238,46 @@ fn search(h: HWND, q: &str) {
     } else {
         format!("scope:{}\n{q}", dir.to_string_lossy())
     };
-    for d in drives {
-        let Some(reply) = ask(d, &query_str) else { continue };
-        indexed = true;
-        for line in reply.lines() {
-            if line.starts_with("... ") { more = format!(", {}", line.trim_start_matches("... ")); continue; }
-            let m = fs::metadata(line).ok();
-            rows.push(row(line.to_string(), m.as_ref()));
-        }
-    }
-    if indexed {
-        SEARCH_GEN.fetch_add(1, Relaxed);
-        search_apply(h, q, rows, &more, true);
-        return;
-    }
     let sg = SEARCH_GEN.fetch_add(1, Relaxed) + 1;
     let q_owned = q.to_string();
     let hw = h as isize;
     ui::set_search(Some(q_owned.clone()));
     unsafe { SetWindowTextW(h, w(&format!("searching: {q_owned}...")).as_ptr()) };
     std::thread::spawn(move || {
-        let (local, cut) = local_search(&dir, &q_owned, sg);
+        winrust_common::set_background_io_thread();
+        let mut rows = vec![];
+        let mut more = String::new();
+        let mut indexed = false;
+        for d in drives {
+            if SEARCH_GEN.load(Relaxed) != sg {
+                return;
+            }
+            let Some(reply) = ask(d, &query_str) else { continue };
+            indexed = true;
+            for line in reply.lines() {
+                if SEARCH_GEN.load(Relaxed) != sg {
+                    return;
+                }
+                if line.starts_with("... ") {
+                    more = format!(", {}", line.trim_start_matches("... "));
+                    continue;
+                }
+                let m = fs::metadata(line).ok();
+                rows.push(row(line.to_string(), m.as_ref()));
+            }
+        }
         if SEARCH_GEN.load(Relaxed) != sg {
             return;
         }
-        let more = if cut { ", stopped early: narrow the search".to_string() } else { String::new() };
-        let payload = Box::into_raw(Box::new((sg, q_owned, local, more)));
+        if !indexed {
+            let (local, cut) = local_search(&dir, &q_owned, sg);
+            if SEARCH_GEN.load(Relaxed) != sg {
+                return;
+            }
+            rows = local;
+            more = if cut { ", stopped early: narrow the search".to_string() } else { String::new() };
+        }
+        let payload = Box::into_raw(Box::new((sg, q_owned, rows, more, indexed)));
         unsafe {
             if PostMessageW(hw as HWND, WM_SEARCH_DONE, payload as usize, 0) == 0 {
                 drop(Box::from_raw(payload));
@@ -1534,6 +1596,7 @@ mod sh {
     pub fn start_thumbs(main: isize) -> std::sync::mpsc::Sender<(u32, usize, PathBuf)> {
         let (tx, rx) = std::sync::mpsc::channel::<(u32, usize, PathBuf)>();
         std::thread::spawn(move || unsafe {
+            winrust_common::set_background_io_thread();
             use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, DeleteObject};
             let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             let (dc, sdc) = (CreateCompatibleDC(std::ptr::null_mut()), CreateCompatibleDC(std::ptr::null_mut()));
@@ -2853,6 +2916,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
                     put(list, LVM_SETICONSPACING, 0, ((THUMB as isize + 34) << 16) | (THUMB as isize + 24));
                     let _ = TX.set(sh::start_thumbs(h as isize));
+                    let _ = ICON_TX.set(start_icons(h as isize));
                     ST.with_borrow_mut(|st| st.himl = himl as isize);
                     col(list, 0, "Name", ui::sc(10), false);
                     col(list, 1, "Date modified", ui::sc(10), false);
@@ -3049,7 +3113,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 }
                                 it.iImage = if r.thumb >= 0 { r.thumb } else { I_IMAGENONE };
                             } else if it.mask & LVIF_IMAGE != 0 {
-                                if r.icon < 0 { r.icon = icon_of(&dir.join(&r.name), r.dir); }
+                                if r.icon < 0 {
+                                    let full = dir.join(&r.name);
+                                    r.icon = icon_of_with_mode(&full, r.dir, false);
+                                    if is_own_icon_ext(&full, r.dir) {
+                                        if let Some(tx) = ICON_TX.get() {
+                                            let _ = tx.send((GEN.load(Relaxed), i, full, r.dir));
+                                        }
+                                    }
+                                }
                                 it.iImage = r.icon;
                             }
                         });
@@ -3171,10 +3243,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_SETFOCUS => { SetFocus(ST.with_borrow(|st| st.list)); 0 }
             WM_APP => { WATCH_PENDING.store(false, Relaxed); reload_select_new(h); 0 }
+            WM_ICON => {
+                let (era, row, ic) = *Box::from_raw(wp as *mut (u32, usize, i32));
+                if era == GEN.load(Relaxed) {
+                    let list = ST.with_borrow_mut(|st| {
+                        if let Some(r) = st.rows.get_mut(row) {
+                            r.icon = ic;
+                        }
+                        st.list
+                    });
+                    put(list, LVM_REDRAWITEMS, row, row as isize);
+                }
+                0
+            }
             WM_SEARCH_DONE => {
-                let (sg, q, rows, more) = *Box::from_raw(wp as *mut (u64, String, Vec<Row>, String));
+                let (sg, q, rows, more, indexed) = *Box::from_raw(wp as *mut (u64, String, Vec<Row>, String, bool));
                 if SEARCH_GEN.load(Relaxed) == sg {
-                    search_apply(h, &q, rows, &more, false);
+                    search_apply(h, &q, rows, &more, indexed);
                 }
                 0
             }
@@ -3260,29 +3345,75 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
     }
 }
 
-fn namespace_target() -> Option<String> {
-    env::args().skip(1).find_map(|a| {
-        let t = a.trim_matches('"').rsplit(',').next().unwrap_or("").to_string();
-        let l = t.to_lowercase();
-        (l.starts_with("::{") || l.starts_with("shell:")).then_some(t)
+fn resolve_known_shell_target(raw: &str) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos};
+    let lower = raw.trim().trim_matches('"').to_ascii_lowercase();
+    let tail = lower.rsplit(',').next().unwrap_or(&lower).trim();
+    if tail == "::{20d04fe0-3aea-1069-a2d8-08002b30309d}" || tail == "shell:mycomputerfolder" || tail == "shell:::{20d04fe0-3aea-1069-a2d8-08002b30309d}" {
+        return Some(PathBuf::from(THIS_PC_KEY));
+    }
+    let fid = match tail {
+        "shell:desktop" => &FOLDERID_Desktop,
+        "shell:personal" | "shell:documents" => &FOLDERID_Documents,
+        "shell:downloads" => &FOLDERID_Downloads,
+        "shell:my pictures" => &FOLDERID_Pictures,
+        "shell:my music" => &FOLDERID_Music,
+        "shell:my video" => &FOLDERID_Videos,
+        _ => return None,
+    };
+    sh::known_dir(fid)
+}
+
+fn is_virtual_namespace_args() -> bool {
+    env::args().skip(1).any(|a| {
+        let t = a.trim().trim_matches('"');
+        if resolve_known_shell_target(t).is_some() {
+            return false;
+        }
+        let l = t.to_ascii_lowercase();
+        let tail = l.rsplit(',').next().unwrap_or(&l).trim();
+        l.starts_with("/idlist")
+            || l.starts_with("/root")
+            || tail.starts_with("::{")
+            || tail.starts_with("shell:")
+            || l.contains(",::{")
     })
+}
+
+fn raw_cmd_tail() -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCommandLineW() -> *const u16;
+    }
+    unsafe {
+        let cmd = wstr(GetCommandLineW());
+        let trimmed = cmd.trim_start();
+        if let Some(after) = trimmed.strip_prefix('"') {
+            if let Some(end) = after.find('"') {
+                return after[end + 1..].trim_start().to_string();
+            }
+        }
+        trimmed.split_once(char::is_whitespace).map_or_else(String::new, |(_, r)| r.trim_start().to_string())
+    }
+}
+
+fn handoff_virtual_to_explorer() {
+    use std::os::windows::process::CommandExt;
+    let win_dir = env::var_os("SystemRoot").or_else(|| env::var_os("WINDIR")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let explorer = win_dir.join("explorer.exe");
+    let tail = raw_cmd_tail();
+    let mut cmd = std::process::Command::new(explorer);
+    if !tail.is_empty() {
+        cmd.raw_arg(tail);
+    }
+    let _ = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
 fn main() {
     winrust_common::install_panic_hook("rust-explorer");
-    if let Some(t) = namespace_target() {
-        if env::var_os("RX_NS_HOP").is_none() {
-            let addr = if t.starts_with("::") { format!("shell:{t}") } else { t };
-            unsafe { env::set_var("RX_NS_HOP", "1") };
-            let (f, v) = (w(&addr), w("explore"));
-            let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-            sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-            sei.fMask = 0x0000_0100 | 0x0000_0400;
-            sei.lpVerb = v.as_ptr();
-            sei.lpFile = f.as_ptr();
-            sei.nShow = SW_SHOWNORMAL;
-            unsafe { ShellExecuteExW(&mut sei) };
-        }
+    winrust_common::reg::heal_folder_verb_override();
+    if is_virtual_namespace_args() {
+        handoff_virtual_to_explorer();
         return;
     }
     sh::init();

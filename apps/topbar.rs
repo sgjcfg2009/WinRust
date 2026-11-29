@@ -152,6 +152,16 @@ const NEXT_LANG: u32 = WM_APP + 16;
 const VOLKEY: u32 = WM_APP + 14;
 const SNIP: u32 = WM_APP + 13;
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true);
+static KB_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const WM_META_DONE: u32 = WM_APP + 20;
+const WM_REHOOK_KB: u32 = WM_APP + 50;
+
+fn rehook_kb() {
+    let tid = KB_TID.load(Relaxed);
+    if tid != 0 {
+        unsafe { PostThreadMessageW(tid, WM_REHOOK_KB, 0, 0) };
+    }
+}
 
 struct Pin {
     lnk: Vec<u16>,
@@ -242,7 +252,6 @@ thread_local! {
     static WIFI: Cell<i32> = const { Cell::new(-1) };
     static INET: Cell<bool> = const { Cell::new(true) };
     static TICK: Cell<u32> = const { Cell::new(0) };
-    static EP: RefCell<Option<IAudioEndpointVolume>> = const { RefCell::new(None) };
     static TB_MSG: Cell<u32> = const { Cell::new(0) };
     static SH_MSG: Cell<u32> = const { Cell::new(0) };
     static EXP_TRAY: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -698,7 +707,7 @@ unsafe fn alt_done(cancel: bool) {
     let (v, i) = SW.take();
     if let Some(&w) = v.get(i).filter(|_| !cancel) {
         if IsIconic(w) != 0 {
-            ShowWindow(w, SW_RESTORE);
+            ShowWindowAsync(w, SW_RESTORE);
         }
         force_fg(w);
     }
@@ -719,7 +728,7 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             } else {
                 SWITCHING.store(false, Relaxed);
                 if GetAsyncKeyState(VK_MENU as i32) < 0 {
-                    keys(&[0xE8]);
+                    queue_dummy_key();
                 }
                 alt_done(false);
             }
@@ -1081,41 +1090,6 @@ unsafe fn cache_icon(key: String, make: impl FnOnce() -> HICON) -> HICON {
     ic
 }
 
-unsafe fn win_icon_with_aumid(w: HWND, aumid: &str) -> (HICON, bool) {
-    let exe = exe_of(w);
-    if exe.ends_with("applicationframehost.exe") {
-        let ic = store_icon(w);
-        if !ic.is_null() {
-            return (ic, false);
-        }
-    }
-    let own = window_own_icon(w);
-    if !own.is_null() {
-        return (own, false);
-    }
-    if !aumid.is_empty() {
-        let ic = cache_icon(format!("aumid:{aumid}"), || aumid_icon(aumid, icon_px()));
-        if !ic.is_null() {
-            return (ic, false);
-        }
-    }
-    if !exe.is_empty() && !is_host(&exe) {
-        let ic = cache_icon(exe.clone(), || {
-            let s = item_icon(&exe, icon_px());
-            if !s.is_null() {
-                return s;
-            }
-            let mut big: HICON = null_mut();
-            ExtractIconExW(wide(&exe).as_ptr(), 0, &mut big, null_mut(), 1);
-            big
-        });
-        if !ic.is_null() {
-            return (ic, false);
-        }
-    }
-    (LoadIconW(null_mut(), IDI_APPLICATION), true)
-}
-
 fn is_host(exe: &str) -> bool {
     const HOSTS: [&str; 8] = ["applicationframehost.exe", "javaw.exe", "java.exe", "pythonw.exe", "python.exe", "mmc.exe", "rundll32.exe", "dllhost.exe"];
     HOSTS.iter().any(|h| exe.rsplit('\\').next() == Some(*h))
@@ -1367,7 +1341,7 @@ fn refresh_buttons() {
         }
         for &w in o.iter() {
             let exe = unsafe { exe_of(w) };
-            let (aumid, icon) = unsafe { win_meta(w) };
+            let (aumid, icon) = unsafe { win_meta(w, &exe) };
             let key = format!("{exe}|{aumid}");
             let same = (!exe.is_empty() && !is_host(&exe)).then(|| keys.iter().position(|k| *k == key)).flatten();
             match same {
@@ -1382,33 +1356,129 @@ fn refresh_buttons() {
     BTNS.set(btns);
 }
 
-thread_local! {
-    static META: RefCell<HashMap<usize, (u32, u64, String, HICON, bool)>> = RefCell::new(HashMap::new());
+struct MetaResult {
+    hwnd: usize,
+    pid: u32,
+    exe: String,
+    aumid: String,
+    icon: isize,
+    fallback: bool,
+    badge: u32,
 }
-const META_RETRY_MS: u64 = 500;
 
-unsafe fn win_meta(w: HWND) -> (String, HICON) {
+fn meta_worker() -> &'static std::sync::mpsc::Sender<(usize, u32, String, i32)> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(usize, u32, String, i32)>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, u32, String, i32)>();
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+            let mut local_cache: HashMap<(String, i32), HICON> = HashMap::new();
+            let mut txt_buf = [0u16; 64];
+            for (hw_val, pid, exe, px) in rx {
+                let w = hw_val as HWND;
+                if IsWindow(w) == 0 {
+                    continue;
+                }
+                let aumid = win_aumid(w);
+                let mut ic: HICON = null_mut();
+                let mut fallback = false;
+                if exe.ends_with("applicationframehost.exe") {
+                    ic = store_icon(w);
+                }
+                if ic.is_null() {
+                    ic = window_own_icon(w);
+                }
+                if ic.is_null() && !aumid.is_empty() {
+                    let k = (format!("aumid:{aumid}"), px);
+                    ic = if let Some(&cached) = local_cache.get(&k) {
+                        cached
+                    } else {
+                        let made = aumid_icon(&aumid, px);
+                        if !made.is_null() {
+                            local_cache.insert(k, made);
+                        }
+                        made
+                    };
+                }
+                if ic.is_null() && !exe.is_empty() && !is_host(&exe) {
+                    let k = (exe.clone(), px);
+                    ic = if let Some(&cached) = local_cache.get(&k) {
+                        cached
+                    } else {
+                        let s = item_icon(&exe, px);
+                        let made = if !s.is_null() {
+                            s
+                        } else {
+                            let mut big: HICON = null_mut();
+                            ExtractIconExW(wide(&exe).as_ptr(), 0, &mut big, null_mut(), 1);
+                            big
+                        };
+                        if !made.is_null() {
+                            local_cache.insert(k, made);
+                        }
+                        made
+                    };
+                }
+                if ic.is_null() {
+                    ic = LoadIconW(null_mut(), IDI_APPLICATION);
+                    fallback = true;
+                }
+                let n = safe_window_text(w, &mut txt_buf);
+                let badge = parse_u16_badge(&txt_buf[..n]).unwrap_or(0);
+                let bar = BAR.load(Relaxed) as HWND;
+                if !bar.is_null() {
+                    let raw = Box::into_raw(Box::new(MetaResult { hwnd: hw_val, pid, exe, aumid, icon: ic as isize, fallback, badge }));
+                    if PostMessageW(bar, WM_META_DONE, raw as usize, 0) == 0 {
+                        drop(Box::from_raw(raw));
+                    }
+                }
+            }
+            windows::Win32::System::Com::CoUninitialize();
+        });
+        tx
+    })
+}
+
+thread_local! {
+    static META: RefCell<HashMap<usize, (u32, u64, String, HICON, bool, u32)>> = RefCell::new(HashMap::new());
+}
+const META_RETRY_MS: u64 = 1500;
+
+unsafe fn win_meta(w: HWND, exe: &str) -> (String, HICON) {
     let mut pid = 0u32;
     GetWindowThreadProcessId(w, &mut pid);
     let now = now_ms();
     if let Some((aumid, ic, fallback, t)) = META.with_borrow(|m| m.get(&(w as usize)).filter(|e| e.0 == pid).map(|e| (e.2.clone(), e.3, e.4, e.1))) {
-        if !fallback || now.saturating_sub(t) < META_RETRY_MS {
-            return (aumid, ic);
+        if fallback && now.saturating_sub(t) >= META_RETRY_MS {
+            META.with_borrow_mut(|m| {
+                if let Some(e) = m.get_mut(&(w as usize)) {
+                    e.1 = now;
+                }
+            });
+            let _ = meta_worker().send((w as usize, pid, exe.to_string(), icon_px()));
         }
-        let (new_ic, new_fb) = win_icon_with_aumid(w, &aumid);
-        let (keep_ic, keep_fb) = if !new_fb && !new_ic.is_null() { (new_ic, false) } else { (ic, fallback) };
-        META.with_borrow_mut(|m| { m.insert(w as usize, (pid, now, aumid.clone(), keep_ic, keep_fb)); });
-        return (aumid, keep_ic);
+        return (aumid, ic);
     }
-    let aumid = win_aumid(w);
-    let (ic, fb) = win_icon_with_aumid(w, &aumid);
+    let ic = EXE_ICONS.with_borrow(|m| m.get(exe).copied()).unwrap_or_else(|| LoadIconW(null_mut(), IDI_APPLICATION));
     META.with_borrow_mut(|m| {
         if m.len() > 256 {
             m.retain(|&hw, _| IsWindow(hw as HWND) != 0);
         }
-        m.insert(w as usize, (pid, now, aumid.clone(), ic, fb));
+        m.insert(w as usize, (pid, now, String::new(), ic, true, 0));
     });
-    (aumid, ic)
+    let _ = meta_worker().send((w as usize, pid, exe.to_string(), icon_px()));
+    (String::new(), ic)
+}
+
+unsafe fn queue_badge_refresh(w: HWND) {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(w, &mut pid);
+    let exe = exe_of(w);
+    let _ = meta_worker().send((w as usize, pid, exe, icon_px()));
 }
 
 unsafe fn hide_stub(w: HWND) {
@@ -1453,20 +1523,15 @@ fn refresh_status() {
         let mut p: SYSTEM_POWER_STATUS = zeroed();
         let ok = GetSystemPowerStatus(&mut p) != 0 && p.BatteryFlag & 128 == 0 && p.BatteryLifePercent <= 100;
         BAT.set(if ok { (p.BatteryLifePercent as i32, p.ACLineStatus == 1) } else { (-1, false) });
-        read_volume();
         let up = !find_other("Shell_TrayWnd").is_null();
         if EXPLORER_UP.swap(up, Relaxed) && !up {
             place(BAR.load(Relaxed) as HWND);
             announce();
         }
-        if n < 16 && n % 4 == 2 && TAPPS.with_borrow(|t| t.is_empty()) {
+        if n == 4 && TAPPS.with_borrow(|t| t.is_empty()) {
             announce();
         }
-        if n % 3 == 0 {
-            read_wifi();
-        }
-    }
-    unsafe {
+        request_status(n % 3 == 0);
         prune_tapps();
         SetWindowPos(HOST.get(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
@@ -2120,44 +2185,31 @@ unsafe fn win_progress(wins: &[HWND]) -> Option<u8> {
 
 unsafe fn win_badge(wins: &[HWND]) -> u32 {
     let mut best = 0u32;
-    let mut buf = [0u16; 64];
-    for &w in wins {
-        let v = GetPropW(w, WINRUST_BADGE.as_ptr()) as usize;
-        if v > 0 {
-            best = best.max(v as u32);
+    META.with_borrow(|m| {
+        for &w in wins {
+            let v = GetPropW(w, WINRUST_BADGE.as_ptr()) as usize;
+            if v > 0 {
+                best = best.max(v as u32);
+            }
+            if let Some(entry) = m.get(&(w as usize)) {
+                best = best.max(entry.5);
+            }
         }
-        let n = safe_window_text(w, &mut buf);
-        if let Some(num) = parse_u16_badge(&buf[..n]) {
-            best = best.max(num);
-        }
-    }
+    });
     best
 }
 
 unsafe fn icon_of(h: HWND) -> HICON {
-    let own = window_own_icon(h);
-    if !own.is_null() {
-        return own;
-    }
-    let aumid = win_aumid(h);
-    if !aumid.is_empty() {
-        let ic = cache_icon(format!("aumid:{aumid}"), || aumid_icon(&aumid, icon_px()));
-        if !ic.is_null() {
-            return ic;
-        }
+    let cached = META.with_borrow(|m| m.get(&(h as usize)).map(|e| e.3).filter(|ic| !ic.is_null()));
+    if let Some(ic) = cached {
+        return ic;
     }
     let exe = exe_of(h);
-    if !exe.is_empty() && !is_host(&exe) {
-        let ic = cache_icon(exe.clone(), || {
-            let mut big: HICON = null_mut();
-            ExtractIconExW(wide(&exe).as_ptr(), 0, &mut big, null_mut(), 1);
-            big
-        });
-        if !ic.is_null() {
-            return ic;
-        }
+    if let Some(ic) = EXE_ICONS.with_borrow(|m| m.get(&exe).copied()) {
+        return ic;
     }
-    LoadIconW(null_mut(), IDI_APPLICATION)
+    let (_, ic) = win_meta(h, &exe);
+    ic
 }
 
 unsafe fn app_window() -> HWND {
@@ -2198,6 +2250,10 @@ unsafe fn repaint_if_changed(hwnd: HWND) {
 }
 
 unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK, ev: u32, w: HWND, id: i32, child: i32, _: u32, _: u32) {
+    if ev == 0x0020 {
+        rehook_kb();
+        return;
+    }
     if id != 0 || child != 0 || w.is_null() {
         return;
     }
@@ -2206,18 +2262,21 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
         return;
     }
     let known = || BTNS.with_borrow(|b| b.iter().any(|b| b.wins.contains(&w)));
-    let top = || GetAncestor(w, GA_PARENT) == GetDesktopWindow();
-    let relevant = match ev {
+    match ev {
         0x0003 => {
             fs_update(bar);
-            true
+            if known() {
+                InvalidateRect(bar, null(), 0);
+            } else if !WIN_DIRTY.replace(true) {
+                SetTimer(bar, 8, 60, None);
+            }
         }
-        0x8001 => known(),
-        0x800C => !known() && GetAncestor(w, GA_ROOT) == w,
-        _ => top() || known(),
-    };
-    if relevant && !WIN_DIRTY.replace(true) {
-        SetTimer(bar, 8, 30, None);
+        0x0016 | 0x0017 | 0x8017 | 0x8018 => {
+            if !WIN_DIRTY.replace(true) {
+                SetTimer(bar, 8, 60, None);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2719,16 +2778,21 @@ unsafe fn paint(hwnd: HWND) {
 }
 
 unsafe fn keys(vks: &[u16]) {
-    let send = |vk: u16, up: bool| {
+    let mut batch: Vec<INPUT> = Vec::with_capacity(vks.len() * 2);
+    let push = |out: &mut Vec<INPUT>, vk: u16, up: bool| {
         let mut i: INPUT = zeroed();
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
+        i.Anonymous.ki.dwExtraInfo = WINRUST_KEY_TAG;
         let ext = if matches!(vk, 0x25..=0x28 | 0x2C | 0x5B | 0x5C) { 0x0001 } else { 0 };
         i.Anonymous.ki.dwFlags = ext | if up { KEYEVENTF_KEYUP } else { 0 };
-        SendInput(1, &i, size_of::<INPUT>() as i32);
+        out.push(i);
     };
-    vks.iter().for_each(|&v| send(v, false));
-    vks.iter().rev().for_each(|&v| send(v, true));
+    vks.iter().for_each(|&v| push(&mut batch, v, false));
+    vks.iter().rev().for_each(|&v| push(&mut batch, v, true));
+    if !batch.is_empty() {
+        SendInput(batch.len() as u32, batch.as_ptr(), size_of::<INPUT>() as i32);
+    }
 }
 
 thread_local! {
@@ -3267,10 +3331,10 @@ unsafe fn win_num(n: usize) {
     let i = wins.iter().position(|&w| w == GetForegroundWindow());
     let w = i.map_or(wins[0], |i| wins[(i + 1) % wins.len()]);
     if wins.len() == 1 && i.is_some() {
-        ShowWindow(w, SW_MINIMIZE);
+        ShowWindowAsync(w, SW_MINIMIZE);
     } else {
         if IsIconic(w) != 0 {
-            ShowWindow(w, SW_RESTORE);
+            ShowWindowAsync(w, SW_RESTORE);
         }
         force_fg(w);
     }
@@ -3329,17 +3393,17 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                         None => wins[0],
                     };
                     if IsIconic(next) != 0 {
-                        ShowWindow(next, SW_RESTORE);
+                        ShowWindowAsync(next, SW_RESTORE);
                     }
                     force_fg(next);
                 }
                 (Some(&w), true) => {
                     let fg = GetForegroundWindow();
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
-                        ShowWindow(fg, SW_MINIMIZE);
+                        ShowWindowAsync(fg, SW_MINIMIZE);
                     } else {
                         if IsIconic(w) != 0 {
-                            ShowWindow(w, SW_RESTORE);
+                            ShowWindowAsync(w, SW_RESTORE);
                         }
                         force_fg(w);
                     }
@@ -3407,6 +3471,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         if wp == 5 && lp != 0 {
             min_rect(lp as *mut ShellHookInfo, hwnd);
             return 1;
+        }
+        let code = wp & 0x7FFF;
+        if code == 6 && lp != 0 {
+            queue_badge_refresh(lp as HWND);
+        }
+        if matches!(code, 1 | 2 | 4 | 6 | 13) && !WIN_DIRTY.replace(true) {
+            SetTimer(hwnd, 8, 60, None);
         }
         return 0;
     }
@@ -3494,10 +3565,46 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_DROPFILES => on_drop(hwnd, wp as HDROP),
+        WM_META_DONE => {
+            let res = *Box::from_raw(wp as *mut MetaResult);
+            if !res.fallback && res.icon != 0 && !res.exe.is_empty() && !is_host(&res.exe) {
+                EXE_ICONS.with_borrow_mut(|m| {
+                    m.entry(res.exe).or_insert(res.icon as HICON);
+                });
+            }
+            META.with_borrow_mut(|m| {
+                if let Some(entry) = m.get_mut(&res.hwnd) {
+                    if entry.0 == res.pid {
+                        let ic = if !res.fallback && res.icon != 0 { res.icon as HICON } else { entry.3 };
+                        let fb = if !res.fallback && res.icon != 0 { false } else { entry.4 };
+                        *entry = (res.pid, now_ms(), res.aumid, ic, fb, res.badge);
+                    }
+                }
+            });
+            if !WIN_DIRTY.replace(true) {
+                SetTimer(hwnd, 8, 40, None);
+            }
+            InvalidateRect(hwnd, null(), 0);
+        }
+        WM_STATUS_DONE => {
+            let v = (wp & 0xFFFF) as u16 as i16 as i32;
+            let muted = (wp >> 16) != 0;
+            let wq = (lp & 0xFFFF) as u16 as i16 as i32;
+            let inet = (lp >> 16) != 0;
+            let changed = VOL.get() != (v, muted) || WIFI.get() != wq || INET.get() != inet;
+            VOL.set((v, muted));
+            WIFI.set(wq);
+            INET.set(inet);
+            if changed {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
         WM_TIMER if wp == 8 => {
             KillTimer(hwnd, 8);
             WIN_DIRTY.set(false);
-            hide_taskbar_if_shown();
+            if !find_other("Shell_TrayWnd").is_null() {
+                hide_taskbar_if_shown();
+            }
             prune_tapps();
             refresh_windows();
             repaint_if_changed(hwnd);
@@ -3541,13 +3648,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_MOUSEWHEEL => {
-            add_volume(if (wp >> 16) as i16 > 0 { 2 } else { -2 });
-            KillTimer(hwnd, 2);
-            if !fly::any_open() {
-                show_tip(vol_tip(), tip_cx(&bar_layout(hwnd), VOL_I));
-                SetTimer(hwnd, 6, 1200, None);
+            let mut pt = POINT { x: (lp & 0xffff) as i16 as i32, y: (lp >> 16) as i16 as i32 };
+            ScreenToClient(hwnd, &mut pt);
+            if matches!(hit(hwnd, pt.x, pt.y), WIFI_I | VOL_I | BAT_I) {
+                add_volume(if (wp >> 16) as i16 > 0 { 2 } else { -2 });
+                KillTimer(hwnd, 2);
+                if !fly::any_open() {
+                    show_tip(vol_tip(), tip_cx(&bar_layout(hwnd), VOL_I));
+                    SetTimer(hwnd, 6, 1200, None);
+                }
+                InvalidateRect(hwnd, null(), 0);
             }
-            InvalidateRect(hwnd, null(), 0);
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
             let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
@@ -3587,7 +3698,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 place(hwnd);
             }
         }
-        WM_DISPLAYCHANGE => place(hwnd),
+        WM_DISPLAYCHANGE => {
+            rehook_kb();
+            place(hwnd);
+        }
         WM_QUERYENDSESSION => return 1,
         WM_ENDSESSION => {
             if wp != 0 {
@@ -3710,7 +3824,7 @@ fn main() {
         SHOWN.set(std::fs::read_to_string(appdata_file("topbar-tray.txt")).ok().map(|s| s.lines().map(str::to_string).collect()));
         load_pins();
         fly::init(GetModuleHandleW(null()));
-        thread::spawn(fly::load_apps);
+        fly::spawn_load_apps();
         thread::spawn(winrust_common::mem::auto_loop);
         let hi = GetModuleHandleW(null());
         let class = wide("topbar");
@@ -3749,8 +3863,8 @@ fn main() {
             if let Some(f) = GetProcAddress(GetModuleHandleW(wide("user32.dll").as_ptr()), b"SetTaskmanWindow\0".as_ptr()) {
                 std::mem::transmute::<_, unsafe extern "system" fn(HWND) -> i32>(f)(hwnd);
             }
-            RegisterShellHookWindow(hwnd);
         }
+        RegisterShellHookWindow(hwnd);
         hide_taskbar();
         place(hwnd);
         refresh();
@@ -3764,18 +3878,34 @@ fn main() {
         let h1 = windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000B, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0);
         WIN_HOOKS.with_borrow_mut(|hooks| {
             if !h1.is_null() { hooks.push(h1); }
-            for (a, b) in [(0x0003, 0x0003), (0x0016, 0x0017), (0x8000, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018)] {
+            for (a, b) in [(0x0003, 0x0003), (0x0016, 0x0017), (0x0020, 0x0020), (0x8017, 0x8018)] {
                 let hk = windows_sys::Win32::UI::Accessibility::SetWinEventHook(a, b, null_mut(), Some(win_event), 0, 0, 2);
                 if !hk.is_null() { hooks.push(hk); }
             }
         });
         thread::spawn(|| {
-            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL};
+            if SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) == 0 {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            }
+            KB_TID.store(GetCurrentThreadId(), Relaxed);
+            let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
             let mut m: MSG = zeroed();
             while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                if m.message == WM_REHOOK_KB {
+                    let next = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
+                    if !next.is_null() {
+                        if !hook.is_null() {
+                            UnhookWindowsHookEx(hook);
+                        }
+                        hook = next;
+                    }
+                    continue;
+                }
                 TranslateMessage(&m);
                 DispatchMessageW(&m);
             }
+            KB_TID.store(0, Relaxed);
             if !hook.is_null() {
                 UnhookWindowsHookEx(hook);
             }

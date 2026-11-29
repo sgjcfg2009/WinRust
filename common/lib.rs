@@ -38,6 +38,23 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+pub fn set_background_io_thread() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY_BELOW_NORMAL};
+    unsafe {
+        if SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN as i32) == 0 {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+}
+
+pub fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.is_empty() {
+        return true;
+    }
+    h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 pub fn with_wide<T>(s: &str, f: impl FnOnce(*const u16) -> T) -> T {
     let mut stack = [0u16; 256];
     let mut len = 0usize;
@@ -162,8 +179,10 @@ pub fn wait_shell_ready() {
     };
 
     let t0 = Instant::now();
+    let mut step = 25u64;
     while !on_default_desktop() && t0.elapsed() < Duration::from_secs(6) {
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(step));
+        step = (step * 2).min(150);
     }
     let custom_shell = reg::exists(r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon", Some("Shell"));
     if !custom_shell {
@@ -177,10 +196,12 @@ pub fn wait_shell_ready() {
             b'T' as u16, b'r' as u16, b'a' as u16, b'y' as u16, b'W' as u16, b'n' as u16, b'd' as u16, 0,
         ];
         let t1 = Instant::now();
+        let mut tray_step = 25u64;
         while unsafe { FindWindowW(TRAY_CLS.as_ptr(), std::ptr::null()).is_null() && FindWindowW(PROGMAN.as_ptr(), PM_TITLE.as_ptr()).is_null() }
             && t1.elapsed() < Duration::from_secs(4)
         {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(tray_step));
+            tray_step = (tray_step * 2).min(150);
         }
     }
 }
