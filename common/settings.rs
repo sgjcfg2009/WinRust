@@ -132,7 +132,7 @@ fn wait(n: u32, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn mark_autostart_done() {
+pub fn mark_autostart_done() {
     use windows_sys::Win32::System::{Registry::*, RemoteDesktop::ProcessIdToSessionId};
     let mut sid = 0u32;
     unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) };

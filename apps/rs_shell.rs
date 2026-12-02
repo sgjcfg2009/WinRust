@@ -6,17 +6,14 @@ use std::{
     ptr, thread,
     time::{Duration, Instant},
 };
-use windows_sys::{
-    Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT},
-        System::Threading::{OpenProcess, WaitForMultipleObjects, WaitForSingleObject},
-        UI::{
-            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
-            Input::KeyboardAndMouse::{MOD_NOREPEAT, MOD_WIN, RegisterHotKey, UnregisterHotKey},
-            WindowsAndMessaging::*,
-        },
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, HWND},
+    System::Threading::{CreateEventW, OpenProcess, WaitForMultipleObjects, WaitForSingleObject},
+    UI::{
+        Input::KeyboardAndMouse::{MOD_NOREPEAT, MOD_WIN, RegisterHotKey, UnregisterHotKey},
+        Shell::ShellExecuteW,
+        WindowsAndMessaging::*,
     },
-    core::BOOL,
 };
 
 const TOPBAR_CLS: [u16; 7] = [b't' as u16, b'o' as u16, b'p' as u16, b'b' as u16, b'a' as u16, b'r' as u16, 0];
@@ -24,6 +21,9 @@ const PROGMAN_CLS: [u16; 8] = [b'P' as u16, b'r' as u16, b'o' as u16, b'g' as u1
 const RS_DESKTOP_TITLE: [u16; 11] = [b'r' as u16, b's' as u16, b'-' as u16, b'd' as u16, b'e' as u16, b's' as u16, b'k' as u16, b't' as u16, b'o' as u16, b'p' as u16, 0];
 
 const WINLOGON: &str = r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+const INI_BOOT_SHELL: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\IniFileMapping\system.ini\boot";
+const INI_USR_SHELL: &str = r"USR:Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+const INI_SYS_SHELL: &str = r"SYS:Microsoft\Windows NT\CurrentVersion\Winlogon";
 const NO_WINDOW: u32 = 0x0800_0000;
 
 fn find_ic(s: &str, needle: &str) -> Option<usize> {
@@ -52,15 +52,12 @@ fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     c
 }
 
-fn reg(args: &[&str]) -> Option<String> {
-    let o = Command::new("reg").args(args).creation_flags(NO_WINDOW).output().ok()?;
-    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
-}
-
+#[cfg(test)]
 fn parse_run(out: &str) -> Vec<String> {
     parse_run_named(out).into_iter().map(|(_, c)| c).collect()
 }
 
+#[cfg(test)]
 fn parse_run_named(out: &str) -> Vec<(String, String)> {
     out.lines()
         .filter_map(|l| {
@@ -70,6 +67,7 @@ fn parse_run_named(out: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(test)]
 fn parse_disabled(out: &str) -> std::collections::HashSet<String> {
     out.lines()
         .filter_map(|l| {
@@ -82,34 +80,139 @@ fn parse_disabled(out: &str) -> std::collections::HashSet<String> {
 
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
 
-fn exe_path(cmd: &str) -> Option<String> {
-    let mut c = cmd.trim().to_string();
-    while let Some(a) = c.find('%') {
-        let b = c[a + 1..].find('%')?;
-        let val = std::env::var(&c[a + 1..a + 1 + b]).ok()?;
-        c = format!("{}{}{}", &c[..a], val, &c[a + b + 2..]);
+fn split_reg_root(path: &str) -> Option<(windows_sys::Win32::System::Registry::HKEY, &str)> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let (root, sub) = path.split_once('\\').unwrap_or((path, ""));
+    if root.eq_ignore_ascii_case("HKLM") || root.eq_ignore_ascii_case("HKEY_LOCAL_MACHINE") {
+        Some((HKEY_LOCAL_MACHINE, sub))
+    } else if root.eq_ignore_ascii_case("HKCU") || root.eq_ignore_ascii_case("HKEY_CURRENT_USER") {
+        Some((HKEY_CURRENT_USER, sub))
+    } else {
+        None
     }
-    let path = match c.strip_prefix('"') {
-        Some(rest) => rest.split('"').next()?.to_string(),
-        None => c[..find_ic(&c, ".exe")? + 4].to_string(),
+}
+
+fn reg_enum_strings(path: &str) -> Vec<(String, String)> {
+    use windows_sys::Win32::System::Registry::*;
+    let Some((root, sub)) = split_reg_root(path) else { return Vec::new() };
+    let mut out = Vec::new();
+    with_wide(sub, |sub_p| unsafe {
+        let mut hk = ptr::null_mut();
+        if RegOpenKeyExW(root, sub_p, 0, KEY_READ, &mut hk) != 0 {
+            return;
+        }
+        let mut idx = 0u32;
+        let mut name = [0u16; 260];
+        let mut data = [0u8; 4096];
+        loop {
+            let mut nlen = name.len() as u32;
+            let mut dlen = data.len() as u32;
+            let mut ty = 0u32;
+            let rc = RegEnumValueW(hk, idx, name.as_mut_ptr(), &mut nlen, ptr::null_mut(), &mut ty, data.as_mut_ptr(), &mut dlen);
+            if rc == 259 {
+                break;
+            }
+            idx += 1;
+            if rc != 0 || (ty != REG_SZ && ty != REG_EXPAND_SZ) || dlen < 2 {
+                continue;
+            }
+            let units: Vec<u16> = data[..dlen as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let used = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+            let val = String::from_utf16_lossy(&units[..used]).trim().to_string();
+            if !val.is_empty() {
+                let n = String::from_utf16_lossy(&name[..nlen as usize]).trim().to_string();
+                out.push((n, val));
+            }
+        }
+        RegCloseKey(hk);
+    });
+    out
+}
+
+fn reg_enum_disabled(path: &str) -> std::collections::HashSet<String> {
+    use windows_sys::Win32::System::Registry::*;
+    let mut out = std::collections::HashSet::new();
+    let Some((root, sub)) = split_reg_root(path) else { return out };
+    with_wide(sub, |sub_p| unsafe {
+        let mut hk = ptr::null_mut();
+        if RegOpenKeyExW(root, sub_p, 0, KEY_READ, &mut hk) != 0 {
+            return;
+        }
+        let mut idx = 0u32;
+        let mut name = [0u16; 260];
+        let mut data = [0u8; 64];
+        loop {
+            let mut nlen = name.len() as u32;
+            let mut dlen = data.len() as u32;
+            let mut ty = 0u32;
+            let rc = RegEnumValueW(hk, idx, name.as_mut_ptr(), &mut nlen, ptr::null_mut(), &mut ty, data.as_mut_ptr(), &mut dlen);
+            if rc == 259 {
+                break;
+            }
+            idx += 1;
+            if rc == 0 && ty == REG_BINARY && dlen >= 1 && (data[0] & 1 == 1) {
+                out.insert(String::from_utf16_lossy(&name[..nlen as usize]).trim().to_lowercase());
+            }
+        }
+        RegCloseKey(hk);
+    });
+    out
+}
+
+fn expand_env_vars(cmd: &str) -> Option<String> {
+    let mut c = cmd.trim().to_string();
+    let mut off = 0usize;
+    while let Some(rel_a) = c[off..].find('%') {
+        let a = off + rel_a;
+        let Some(b) = c[a + 1..].find('%') else { break };
+        let key = &c[a + 1..a + 1 + b];
+        if let Ok(val) = std::env::var(key) {
+            c.replace_range(a..=a + b + 1, &val);
+            off = a + val.len();
+        } else {
+            return None;
+        }
+    }
+    Some(c)
+}
+
+fn split_autostart_cmd(cmd: &str) -> Option<(String, String)> {
+    let c = expand_env_vars(cmd)?;
+    let (exe, rest) = if let Some(after) = c.strip_prefix('"') {
+        let end = after.find('"')?;
+        (after[..end].to_string(), after[end + 1..].trim().to_string())
+    } else {
+        let mut pos = 0usize;
+        let mut found = None;
+        while let Some(rel) = find_ic(&c[pos..], ".exe") {
+            let idx = pos + rel + 4;
+            let next_ok = c[idx..].chars().next().is_none_or(char::is_whitespace);
+            if next_ok {
+                found = Some((c[..idx].to_string(), c[idx..].trim().to_string()));
+                break;
+            }
+            pos += rel + 4;
+        }
+        found?
     };
-    path.get(path.len().saturating_sub(4)..).is_some_and(|e| e.eq_ignore_ascii_case(".exe")).then_some(path)
+    exe.get(exe.len().saturating_sub(4)..).is_some_and(|e| e.eq_ignore_ascii_case(".exe")).then_some((exe, rest))
+}
+
+fn exe_path(cmd: &str) -> Option<String> {
+    split_autostart_cmd(cmd).map(|(exe, _)| exe)
 }
 
 fn autostart() -> Vec<String> {
     let mut v = vec![];
-    let off = |key: String| reg(&["query", &key]).map(|o| parse_disabled(&o)).unwrap_or_default();
     let runs = [
         (r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run", format!(r"HKLM\{APPROVED}\Run")),
         (r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", format!(r"HKLM\{APPROVED}\Run32")),
         (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", format!(r"HKCU\{APPROVED}\Run")),
     ];
     for (key, approved) in runs {
-        let disabled = off(approved);
+        let disabled = reg_enum_disabled(&approved);
         v.extend(
-            reg(&["query", key])
-                .map(|o| parse_run_named(&o))
-                .unwrap_or_default()
+            reg_enum_strings(key)
                 .into_iter()
                 .filter(|(n, _)| !disabled.contains(&n.to_lowercase()))
                 .map(|(_, c)| c),
@@ -121,7 +224,7 @@ fn autostart() -> Vec<String> {
     ];
     for (d, approved) in dirs {
         let Ok(d) = d else { continue };
-        let disabled = off(approved);
+        let disabled = reg_enum_disabled(&approved);
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().to_lowercase();
             if name == "desktop.ini" || disabled.contains(&name) {
@@ -134,6 +237,29 @@ fn autostart() -> Vec<String> {
     v.retain(|c| !contains_ic(c, "rs-shell") && !contains_ic(c, r"\topbar\") && seen.insert(c.to_lowercase()));
     v.retain(|c| exe_path(c).is_none_or(|p| std::path::Path::new(&p).exists()));
     v
+}
+
+fn launch_autostart_entry(c: &str) {
+    if let Some((exe, args)) = split_autostart_cmd(c) {
+        if std::path::Path::new(&exe).is_file() {
+            let mut cmd = quiet(&exe);
+            if !args.is_empty() {
+                cmd.raw_arg(&args);
+            }
+            let r = cmd.spawn();
+            log(&format!("start exe {exe} -> {:?}", r.map(|_| ())));
+            return;
+        }
+    }
+    let expanded = expand_env_vars(c).unwrap_or_else(|| c.trim().to_string());
+    let target = expanded.trim().trim_matches('"');
+    if target.is_empty() {
+        return;
+    }
+    let r = with_wide("open", |verb| {
+        with_wide(target, |file| unsafe { ShellExecuteW(ptr::null_mut(), verb, file, ptr::null(), ptr::null(), SW_SHOWNORMAL) as isize })
+    });
+    log(&format!("shellexec {target} -> ok={}", r > 32));
 }
 
 fn dir() -> PathBuf {
@@ -167,23 +293,9 @@ fn hwnd_proc(h: HWND) -> HANDLE {
     unsafe { OpenProcess(0x0010_0000, 0, pid) }
 }
 
-unsafe extern "system" fn on_minimize(_: HWINEVENTHOOK, _: u32, h: HWND, id_obj: i32, id_child: i32, _: u32, _: u32) {
-    if id_obj == 0 && id_child == 0 && !h.is_null() {
-        unsafe { park(h, 0) };
-    }
-}
-
-unsafe extern "system" fn park(h: HWND, _: LPARAM) -> BOOL {
-    unsafe {
-        if IsWindowVisible(h) != 0 && IsIconic(h) != 0 {
-            let mut r: RECT = std::mem::zeroed();
-            GetWindowRect(h, &mut r);
-            if r.left > -30000 {
-                SetWindowPos(h, ptr::null_mut(), -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-            }
-        }
-        1
-    }
+fn ensure_arw_hide() {
+    let mut mm = MINIMIZEDMETRICS { cbSize: size_of::<MINIMIZEDMETRICS>() as u32, iWidth: 0, iHorzGap: 0, iVertGap: 0, iArrange: ARW_HIDE as i32 };
+    unsafe { SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, mm.cbSize, &mut mm as *mut _ as _, 0) };
 }
 
 fn to_bmp(src: &str, dst: &std::path::Path) {
@@ -228,93 +340,135 @@ fn wallpaper_source() -> Option<PathBuf> {
     wallpaper_value().map(PathBuf::from).into_iter().chain(transcoded).find(|p| p.is_file())
 }
 
-fn wallpaper_bmp() -> Option<PathBuf> {
-    let src = wallpaper_source()?;
-    if src.extension().is_some_and(|e| e.eq_ignore_ascii_case("bmp")) {
-        return Some(src);
-    }
-    let bmp = bmp_copy()?;
-    let modified = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    if !bmp.is_file() || modified(&bmp) < modified(&src) {
-        let _ = std::fs::create_dir_all(bmp.parent()?);
-        let _ = std::fs::remove_file(&bmp);
-        to_bmp(&src.to_string_lossy(), &bmp);
-    }
-    bmp.is_file().then_some(bmp)
-}
-
 fn bmp_copy() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("rs-shell").join("wallpaper.bmp"))
 }
 
-fn set_wallpaper() {
-    let Some(path) = wallpaper_bmp() else { return };
-    with_wide(&path.to_string_lossy(), |w| unsafe {
-        SystemParametersInfoW(0x14, 0, w as _, 0);
-    });
+fn refresh_wallpaper_cache() -> bool {
+    let Some(src) = wallpaper_source() else { return false };
+    if src.extension().is_some_and(|e| e.eq_ignore_ascii_case("bmp")) {
+        return false;
+    }
+    let Some(bmp) = bmp_copy() else { return false };
+    let modified = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if !bmp.is_file() || modified(&bmp) < modified(&src) {
+        if let Some(parent) = bmp.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&bmp);
+        to_bmp(&src.to_string_lossy(), &bmp);
+        if bmp.is_file() {
+            with_wide(&bmp.to_string_lossy(), |w| unsafe {
+                SystemParametersInfoW(0x14, 0, w as _, 0);
+            });
+            let desk = unsafe { FindWindowW(PROGMAN_CLS.as_ptr(), RS_DESKTOP_TITLE.as_ptr()) };
+            if !desk.is_null() {
+                unsafe { PostMessageW(desk, WM_SETTINGCHANGE, SPI_SETDESKWALLPAPER as usize, 0) };
+            }
+            return true;
+        }
+    }
+    false
 }
 
 fn log(msg: &str) {
     winrust_common::log("rs-shell", msg);
 }
 
-fn launch_topbar(bar_exe: &PathBuf) -> Option<Child> {
+fn trigger_task_or_spawn(task_name: &str, exe: &PathBuf) -> Option<Child> {
     if !winrust_common::proc::elevated()
-        && winrust_common::reg::exists(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\topbar", None)
+        && winrust_common::reg::exists(&format!(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\{task_name}"), None)
     {
-        if quiet("schtasks").args(["/run", "/tn", "topbar"]).status().is_ok_and(|s| s.success()) {
-            for _ in 0..20 {
-                if bar_up() {
-                    log("topbar launched via elevated scheduled task");
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
+        if quiet("schtasks").args(["/run", "/tn", task_name]).status().is_ok_and(|s| s.success()) {
+            log(&format!("{task_name} triggered via scheduled task"));
+            return None;
         }
     }
-    let r = quiet(bar_exe).spawn();
-    log(&format!("topbar spawn -> {:?}", r.as_ref().map(|_| ())));
+    let r = quiet(exe).spawn();
+    log(&format!("{task_name} spawn -> {:?}", r.as_ref().map(|_| ())));
     r.ok()
 }
 
 fn run_shell() {
-    winrust_common::signal_shell_ready();
-    log("start");
-    let mut mm = MINIMIZEDMETRICS { cbSize: size_of::<MINIMIZEDMETRICS>() as u32, iWidth: 0, iHorzGap: 0, iVertGap: 0, iArrange: ARW_HIDE as i32 };
-    unsafe { SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, mm.cbSize, &mut mm as *mut _ as _, 0) };
-    let wp = thread::spawn(set_wallpaper);
+    log("start (direct shell)");
+    ensure_arw_hide();
+    winrust_common::settings::mark_autostart_done();
+
+    let ev_desk = with_wide("Local\\WinRust-DesktopReady", |w| unsafe { CreateEventW(ptr::null(), 1, 0, w) });
+    let ev_bar = with_wide("Local\\WinRust-BarReady", |w| unsafe { CreateEventW(ptr::null(), 1, 0, w) });
+
     let bar_exe = find_exe("topbar.exe");
-    let bar_child = if !bar_up() { launch_topbar(&bar_exe) } else { None };
-    let hotkeys = find_exe("reshell.exe");
-    if hotkeys.exists() {
-        log(&format!("reshell spawn -> {:?}", quiet(&hotkeys).spawn().map(|_| ())));
+    let has_bar = bar_exe.exists();
+    let (bar_tx, bar_rx) = std::sync::mpsc::channel();
+    if has_bar && !bar_up() {
+        let be = bar_exe.clone();
+        thread::spawn(move || {
+            let _ = bar_tx.send(trigger_task_or_spawn("topbar", &be));
+        });
+    } else {
+        let _ = bar_tx.send(None);
     }
+
+    let hotkeys = find_exe("reshell.exe");
+    if hotkeys.exists() && winrust_common::proc::pids("reshell.exe").is_empty() {
+        let hk = hotkeys.clone();
+        thread::spawn(move || {
+            let _ = trigger_task_or_spawn("reshell", &hk);
+        });
+    }
+
     let desktop = dir().join("rust-explorer.exe");
+    let has_desk = desktop.exists();
     let desktop_up = || unsafe { !FindWindowW(PROGMAN_CLS.as_ptr(), RS_DESKTOP_TITLE.as_ptr()).is_null() };
-    log(&format!("desktop exe {} exists={} up={}", desktop.display(), desktop.exists(), desktop_up()));
-    if desktop.exists() && !desktop_up() {
+    if has_desk && !desktop_up() {
         log(&format!("desktop spawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ())));
     }
+
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(1500) {
+        let desk_ready = !has_desk
+            || (!ev_desk.is_null() && unsafe { WaitForSingleObject(ev_desk, 0) } == 0)
+            || desktop_up();
+        let bar_ready = !has_bar
+            || (!ev_bar.is_null() && unsafe { WaitForSingleObject(ev_bar, 0) } == 0)
+            || bar_up();
+        if desk_ready && bar_ready {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    if !ev_desk.is_null() {
+        unsafe { CloseHandle(ev_desk) };
+    }
+    if !ev_bar.is_null() {
+        unsafe { CloseHandle(ev_bar) };
+    }
+
+    winrust_common::signal_shell_ready();
+    log(&format!("shell ready signaled in {} ms", t0.elapsed().as_millis()));
+
     thread::spawn(move || {
+        winrust_common::set_background_io_thread();
+        let wp = thread::spawn(refresh_wallpaper_cache);
+        thread::sleep(Duration::from_millis(250));
         let list = autostart();
         log(&format!("autostart: {} entries", list.len()));
         for c in list {
-            let r = quiet("cmd").raw_arg(format!("/c start \"\" {c}")).spawn();
-            log(&format!("start {c} -> {:?}", r.map(|_| ())));
+            launch_autostart_entry(&c);
         }
         let _ = wp.join();
-        thread::sleep(Duration::from_secs(4));
-        set_wallpaper();
     });
-    unsafe { EnumWindows(Some(park), 0) };
-    thread::spawn(move || supervise(bar_child));
+
+    thread::spawn(move || {
+        let bar_child = bar_rx.recv_timeout(Duration::from_secs(2)).ok().flatten();
+        supervise(bar_child);
+    });
     hotkey_loop();
 }
 
 fn hotkey_loop() {
     let has_reshell = find_exe("reshell.exe").exists();
     unsafe {
-        let hook = SetWinEventHook(0x0016, 0x0016, ptr::null_mut(), Some(on_minimize), 0, 0, 0);
         if !has_reshell {
             RegisterHotKey(ptr::null_mut(), 1, MOD_WIN | MOD_NOREPEAT, 'D' as u32);
             RegisterHotKey(ptr::null_mut(), 2, MOD_WIN | MOD_NOREPEAT, 'E' as u32);
@@ -334,32 +488,63 @@ fn hotkey_loop() {
             UnregisterHotKey(ptr::null_mut(), 1);
             UnregisterHotKey(ptr::null_mut(), 2);
         }
-        if !hook.is_null() {
-            UnhookWinEvent(hook);
-        }
     }
 }
 
 fn supervise(mut bar_child: Option<Child>) {
     let bar_exe = find_exe("topbar.exe");
-    let (mut starts, mut since) = (0, Instant::now());
+    let has_bar = bar_exe.exists();
+    let desktop = dir().join("rust-explorer.exe");
+    let has_desk = desktop.exists();
+    let desktop_hwnd = || unsafe { FindWindowW(PROGMAN_CLS.as_ptr(), RS_DESKTOP_TITLE.as_ptr()) };
+    let (mut starts, mut since, mut dmiss) = (0u32, Instant::now(), 0u32);
     loop {
         if let Some(mut c) = bar_child.take() {
-            let _ = c.wait();
-        } else {
-            let bar = bar_hwnd();
-            if !bar.is_null() {
-                let h = hwnd_proc(bar);
-                if !h.is_null() {
-                    unsafe {
-                        WaitForSingleObject(h, 0xFFFF_FFFF);
-                        CloseHandle(h);
-                    }
-                    continue;
-                }
-                thread::sleep(Duration::from_secs(2));
-                continue;
+            if !bar_up() {
+                let _ = c.wait();
             }
+        }
+        let bar = if has_bar { bar_hwnd() } else { ptr::null_mut() };
+        let desk = if has_desk { desktop_hwnd() } else { ptr::null_mut() };
+        let mut handles: [HANDLE; 2] = [ptr::null_mut(); 2];
+        let mut count = 0u32;
+        let hb = hwnd_proc(bar);
+        if !hb.is_null() {
+            handles[count as usize] = hb;
+            count += 1;
+        }
+        let hd = hwnd_proc(desk);
+        if !hd.is_null() {
+            handles[count as usize] = hd;
+            count += 1;
+        }
+        if (!has_bar || !bar.is_null()) && (!has_desk || !desk.is_null()) && count > 0 {
+            unsafe {
+                WaitForMultipleObjects(count, handles.as_ptr(), 0, 0xFFFF_FFFF);
+                for h in &handles[..count as usize] {
+                    CloseHandle(*h);
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        for h in &handles[..count as usize] {
+            unsafe { CloseHandle(*h) };
+        }
+        thread::sleep(Duration::from_millis(1200));
+
+        if has_desk && desktop_hwnd().is_null() && !winrust_common::settings::explorer_lent() {
+            dmiss += 1;
+            if dmiss >= 2 {
+                log(&format!("desktop respawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ())));
+                dmiss = 0;
+            }
+        } else {
+            dmiss = 0;
+        }
+
+        if !has_bar || bar_up() {
+            continue;
         }
         if since.elapsed() > Duration::from_secs(120) {
             (starts, since) = (0, Instant::now());
@@ -370,12 +555,15 @@ fn supervise(mut bar_child: Option<Child>) {
             let _ = quiet("explorer.exe").spawn();
             std::process::exit(0);
         }
-        match quiet(&bar_exe).spawn() {
-            Ok(c) => bar_child = Some(c),
-            Err(_) => {
-                let _ = quiet(&bar_exe).arg("--restore").status();
-                let _ = quiet("explorer.exe").spawn();
-                std::process::exit(0);
+        bar_child = trigger_task_or_spawn("topbar", &bar_exe);
+        if bar_child.is_none() && !bar_up() {
+            match quiet(&bar_exe).spawn() {
+                Ok(c) => bar_child = Some(c),
+                Err(_) => {
+                    let _ = quiet(&bar_exe).arg("--restore").status();
+                    let _ = quiet("explorer.exe").spawn();
+                    std::process::exit(0);
+                }
             }
         }
     }
@@ -431,23 +619,31 @@ fn start_shell_explorer() {
 fn overlay() {
     let replace = replace_on();
     log(&format!("overlay start (replace explorer: {replace})"));
-    let wp = thread::spawn(wallpaper_bmp);
+    ensure_arw_hide();
     winrust_common::wait_shell_ready();
-    let bar_exe = find_exe("topbar.exe");
-    let has_bar = bar_exe.exists();
-    if has_bar && !bar_up() {
-        let _ = launch_topbar(&bar_exe);
-    }
-    let hk = find_exe("reshell.exe");
-    if hk.exists() {
-        log(&format!("reshell spawn -> {:?}", quiet(&hk).spawn().map(|_| ())));
-    }
-    let _ = wp.join();
     let desktop = dir().join("rust-explorer.exe");
     let up = || unsafe { !FindWindowW(PROGMAN_CLS.as_ptr(), RS_DESKTOP_TITLE.as_ptr()).is_null() };
     if desktop.exists() && !up() {
         log(&format!("desktop spawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ())));
     }
+    let bar_exe = find_exe("topbar.exe");
+    let has_bar = bar_exe.exists();
+    if has_bar && !bar_up() {
+        let be = bar_exe.clone();
+        thread::spawn(move || {
+            let _ = trigger_task_or_spawn("topbar", &be);
+        });
+    }
+    let hk = find_exe("reshell.exe");
+    if hk.exists() && winrust_common::proc::pids("reshell.exe").is_empty() {
+        thread::spawn(move || {
+            let _ = trigger_task_or_spawn("reshell", &hk);
+        });
+    }
+    thread::spawn(|| {
+        winrust_common::set_background_io_thread();
+        refresh_wallpaper_cache();
+    });
     if replace {
         thread::spawn(move || overlay_watch(replace, has_bar, desktop, up));
         hotkey_loop();
@@ -523,7 +719,7 @@ fn overlay_watch(replace: bool, has_bar: bool, desktop: PathBuf, up: impl Fn() -
             continue;
         }
         starts += 1;
-        let respawned = if starts <= 3 { launch_topbar(&bar_exe); bar_up() || starts < 3 } else { false };
+        let respawned = if starts <= 3 { let _ = trigger_task_or_spawn("topbar", &bar_exe); bar_up() || starts < 3 } else { false };
         if starts > 3 || (!respawned && !bar_exe.exists()) {
             let _ = quiet(&bar_exe).arg("--restore").status();
             if replace {
@@ -578,7 +774,7 @@ fn main() {
             0
         }
         ["--dry-run"] => {
-            println!("wallpaper: {:?}", reg(&["query", r"HKCU\Control Panel\Desktop", "/v", "WallPaper"]).map(|o| parse_run(&o)));
+            println!("wallpaper: {:?}", wallpaper_value());
             autostart().iter().for_each(|c| println!("autostart: {c}"));
             let bar = find_exe("topbar.exe");
             println!("topbar: {} ({})", bar.display(), if bar.exists() { "found" } else { "MISSING" });
@@ -590,16 +786,21 @@ fn main() {
             if !find_exe("topbar.exe").exists() {
                 eprintln!("refusing: topbar.exe is not next to {} (no bar = no way to launch anything)", exe.display());
                 1
-            } else if winrust_common::reg::set_str(WINLOGON, Some("Shell"), &exe.to_string_lossy()) {
-                println!("done: you get rs-shell instead of explorer at the next sign-in.\nundo: rs-shell --disable   (or: reg delete \"{WINLOGON}\" /v Shell /f)");
-                0
             } else {
-                eprintln!("reg add failed");
-                1
+                let ini_ok = winrust_common::reg::set_str(INI_BOOT_SHELL, Some("Shell"), INI_USR_SHELL);
+                let usr_ok = winrust_common::reg::set_str(WINLOGON, Some("Shell"), &format!("\"{}\"", exe.display()));
+                if ini_ok && usr_ok {
+                    println!("done: you get rs-shell instead of explorer at the next sign-in.\nundo: rs-shell --disable");
+                    0
+                } else {
+                    eprintln!("registry update failed (run as administrator to set IniFileMapping)");
+                    1
+                }
             }
         }
         ["--disable"] => {
             let _ = winrust_common::reg::delete_value(WINLOGON, Some("Shell"));
+            let _ = winrust_common::reg::set_str(INI_BOOT_SHELL, Some("Shell"), INI_SYS_SHELL);
             println!("done: normal shell at the next sign-in");
             0
         }
@@ -668,5 +869,18 @@ mod tests {
         let off = super::parse_disabled(out);
         assert!(off.contains("discord") && off.contains("spotify web"));
         assert!(!off.contains("onedrive") && !off.contains("odd") && !off.contains("junk"));
+    }
+    #[test]
+    fn splits_autostart_commands() {
+        assert_eq!(
+            super::split_autostart_cmd(r#""C:\Program Files\App\app.exe" --minimized -x"#),
+            Some((r"C:\Program Files\App\app.exe".to_string(), "--minimized -x".to_string()))
+        );
+        assert_eq!(
+            super::split_autostart_cmd(r"C:\Tools\tray.exe /silent"),
+            Some((r"C:\Tools\tray.exe".to_string(), "/silent".to_string()))
+        );
+        assert_eq!(super::split_autostart_cmd(r#""C:\Users\u\Startup\foo.lnk""#), None);
+        assert!(super::split_autostart_cmd(r"%windir%\system32\z.exe --ok").unwrap().0.to_lowercase().ends_with(r"\z.exe"));
     }
 }

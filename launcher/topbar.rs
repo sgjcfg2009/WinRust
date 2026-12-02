@@ -62,11 +62,19 @@ pub(crate) fn bar_install() -> Result<(), String> {
         }
         let _ = winrust_common::launch::program(&dst.to_string_lossy());
     }
+    if rx_dir().join("rs-shell.exe").is_file() && winrust_common::reg::get_dword(RX_SWITCH, "ReplaceExplorer") == Some(1) {
+        match enable_direct_shell() {
+            Ok(true) => {}
+            Ok(false) => {}
+            Err(e) => soft("direct shell", Err(e)),
+        }
+    }
     soft("PowerShell profile was not written", profile_install());
     Ok(())
 }
 
 pub(crate) fn bar_uninstall() -> Result<(), String> {
+    restore_direct_shell();
     winrust_common::reg::delete_value(RUN_KEY, Some("topbar"));
     winrust_common::reg::delete_value(RUN_KEY, Some("reshell"));
     stop_and_delete_task("topbar");
@@ -74,6 +82,15 @@ pub(crate) fn bar_uninstall() -> Result<(), String> {
     kill_procs(&["reshell.exe"]);
     kill_procs(&["topbar.exe"]);
     restore_windows_taskbar();
+    if rx_dir().join("rs-shell.exe").is_file() && winrust_common::reg::get_dword(RX_SWITCH, "ReplaceExplorer") == Some(1) {
+        let sh = rx_dir().join("rs-shell.exe");
+        if register_logon_task("rs-overlay", &sh, "--overlay", true).is_err() {
+            let _ = winrust_common::reg::set_str(RUN_KEY, Some("rs-overlay"), &format!("\"{}\" --overlay", sh.display()));
+        }
+        if winrust_common::proc::shell_explorers().is_empty() {
+            let _ = winrust_common::proc::start_shell_explorer();
+        }
+    }
     if !rx_dir().join("rust-explorer.exe").is_file() {
         restore_startallback();
     }

@@ -14,6 +14,10 @@ pub(crate) fn rx_dir() -> PathBuf {
 
 pub(crate) const RX_STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rust-explorer";
 pub(crate) const WINLOGON_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+pub(crate) const USER_WINLOGON: &str = r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+pub(crate) const INI_BOOT_SHELL: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\IniFileMapping\system.ini\boot";
+pub(crate) const INI_USR_SHELL: &str = r"USR:Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+pub(crate) const INI_SYS_SHELL: &str = r"SYS:Microsoft\Windows NT\CurrentVersion\Winlogon";
 pub(crate) const RX_SWITCH: &str = r"HKCU\Software\rs-shell";
 pub(crate) const RX_FOLDERS: [(usize, &str); 4] = [
     (0, r"HKCU\Software\Classes\Directory\shell\open"),
@@ -118,6 +122,83 @@ pub(crate) fn rx_folders_bak(i: usize) -> PathBuf {
 
 pub(crate) fn rx_lnk() -> PathBuf {
     program_data().join(r"plugin-launcher\rs-overlay.lnk")
+}
+
+pub(crate) fn enable_direct_shell() -> Result<bool, String> {
+    let sh = rx_dir().join("rs-shell.exe");
+    let bar = bar_dir().join("topbar.exe");
+    if !sh.is_file() || !bar.is_file() || winrust_common::reg::get_dword(RX_SWITCH, "ReplaceExplorer") != Some(1) {
+        return Ok(false);
+    }
+    if winrust_common::reg::get_str(RX_STATE, "PrevIniShell").is_none() {
+        let prev_ini = winrust_common::reg::get_str(INI_BOOT_SHELL, "Shell").unwrap_or_else(|| INI_SYS_SHELL.to_string());
+        if !winrust_common::reg::set_str(RX_STATE, Some("PrevIniShell"), &prev_ini) {
+            return Err(format!("{RX_STATE}: failed to save PrevIniShell"));
+        }
+    }
+    if winrust_common::reg::get_dword(RX_STATE, "PrevUserShellSaved").is_none() {
+        match winrust_common::reg::get_str(USER_WINLOGON, "Shell") {
+            Some(prev) if !winrust_common::contains_ascii_ci(&prev, "rs-shell") => {
+                if !winrust_common::reg::set_str(RX_STATE, Some("PrevUserShell"), &prev)
+                    || !winrust_common::reg::set_dword(RX_STATE, "PrevUserShellSaved", 1)
+                {
+                    return Err(format!("{RX_STATE}: failed to save PrevUserShell"));
+                }
+            }
+            _ => {
+                if !winrust_common::reg::set_dword(RX_STATE, "PrevUserShellSaved", 2) {
+                    return Err(format!("{RX_STATE}: failed to mark PrevUserShellSaved"));
+                }
+            }
+        }
+    }
+    if !winrust_common::reg::set_str(INI_BOOT_SHELL, Some("Shell"), INI_USR_SHELL) {
+        return Err(format!("{INI_BOOT_SHELL}: failed to enable per-user Winlogon Shell mapping"));
+    }
+    let shell_cmd = format!("\"{}\"", sh.display());
+    if !winrust_common::reg::set_str(USER_WINLOGON, Some("Shell"), &shell_cmd) {
+        return Err(format!("{USER_WINLOGON}: failed to set rs-shell as Winlogon Shell"));
+    }
+    winrust_common::reg::delete_value(RUN_KEY, Some("rs-overlay"));
+    stop_and_delete_task("rs-overlay");
+    let rsh = bar_dir().join("reshell.exe");
+    if register_ondemand_task("topbar", &bar, "", true).is_ok() {
+        winrust_common::reg::delete_value(RUN_KEY, Some("topbar"));
+    }
+    if rsh.is_file() && register_ondemand_task("reshell", &rsh, "", true).is_ok() {
+        winrust_common::reg::delete_value(RUN_KEY, Some("reshell"));
+    }
+    Ok(true)
+}
+
+pub(crate) fn restore_direct_shell() {
+    let saved_kind = winrust_common::reg::get_dword(RX_STATE, "PrevUserShellSaved");
+    let cur_user = winrust_common::reg::get_str(USER_WINLOGON, "Shell");
+    if saved_kind.is_some() || cur_user.as_deref().is_some_and(|s| winrust_common::contains_ascii_ci(s, "rs-shell")) {
+        match saved_kind {
+            Some(1) => {
+                if let Some(prev) = winrust_common::reg::get_str(RX_STATE, "PrevUserShell") {
+                    if !winrust_common::reg::set_str(USER_WINLOGON, Some("Shell"), &prev) {
+                        soft("User Winlogon Shell", Err(format!("{USER_WINLOGON}: failed to restore Shell")));
+                    }
+                }
+            }
+            _ => {
+                winrust_common::reg::delete_value(USER_WINLOGON, Some("Shell"));
+            }
+        }
+    }
+    let prev_ini = winrust_common::reg::get_str(RX_STATE, "PrevIniShell");
+    let cur_ini = winrust_common::reg::get_str(INI_BOOT_SHELL, "Shell");
+    if prev_ini.is_some() || cur_ini.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(INI_USR_SHELL)) {
+        let target = prev_ini.as_deref().unwrap_or(INI_SYS_SHELL);
+        if !winrust_common::reg::set_str(INI_BOOT_SHELL, Some("Shell"), target) {
+            soft("IniFileMapping Shell", Err(format!("{INI_BOOT_SHELL}: failed to restore Shell")));
+        }
+    }
+    winrust_common::reg::delete_value(RX_STATE, Some("PrevIniShell"));
+    winrust_common::reg::delete_value(RX_STATE, Some("PrevUserShell"));
+    winrust_common::reg::delete_value(RX_STATE, Some("PrevUserShellSaved"));
 }
 
 fn save_windows_desktop_icons() {
@@ -237,17 +318,24 @@ pub(crate) fn rx_install() -> Result<(), String> {
             return Err(format!("{c}: failed to register rust-explorer verb"));
         }
     }
-    let task_ok = register_logon_task("rs-overlay", &sh, "--overlay", true).is_ok();
-    if task_ok {
-        winrust_common::reg::delete_value(RUN_KEY, Some("rs-overlay"));
-    } else {
-        WARN.lock().unwrap_or_else(|e| e.into_inner()).push("rs-overlay task was not created: it starts via Run, with a Windows startup delay".into());
-        if !winrust_common::reg::set_str(RUN_KEY, Some("rs-overlay"), &format!("\"{}\" --overlay", sh.display())) {
-            return Err(format!("{RUN_KEY}: failed to register rs-overlay"));
-        }
-    }
     if !winrust_common::reg::set_dword(RX_SWITCH, "ReplaceExplorer", 1) {
         return Err(format!("{RX_SWITCH}: failed to set ReplaceExplorer"));
+    }
+    let direct_ok = enable_direct_shell().unwrap_or_else(|e| {
+        soft("direct shell", Err(e));
+        false
+    });
+    let mut overlay_task_ok = false;
+    if !direct_ok {
+        overlay_task_ok = register_logon_task("rs-overlay", &sh, "--overlay", true).is_ok();
+        if overlay_task_ok {
+            winrust_common::reg::delete_value(RUN_KEY, Some("rs-overlay"));
+        } else {
+            WARN.lock().unwrap_or_else(|e| e.into_inner()).push("rs-overlay task was not created: it starts via Run, with a Windows startup delay".into());
+            if !winrust_common::reg::set_str(RUN_KEY, Some("rs-overlay"), &format!("\"{}\" --overlay", sh.display())) {
+                return Err(format!("{RUN_KEY}: failed to register rs-overlay"));
+            }
+        }
     }
     if !winrust_common::reg::set_dword(WINLOGON_KEY, "AutoRestartShell", 0) {
         return Err(format!("{WINLOGON_KEY}: failed to clear AutoRestartShell"));
@@ -260,18 +348,31 @@ pub(crate) fn rx_install() -> Result<(), String> {
     let lnk = rx_lnk();
     let _ = fs::create_dir_all(lnk.parent().unwrap());
     soft("overlay is not running now: it starts at the next logon", shortcut(&lnk, &sh, "--overlay"));
-    if !(task_ok && run("schtasks", &["/run", "/tn", "rs-overlay"]).is_ok()) {
+    if direct_ok {
+        let _ = Command::new(&sh).arg("--overlay").creation_flags(0x0800_0000).spawn();
+    } else if !(overlay_task_ok && run("schtasks", &["/run", "/tn", "rs-overlay"]).is_ok()) {
         let _ = Command::new("explorer.exe").arg(&lnk).spawn();
     }
     Ok(())
 }
 
 pub(crate) fn rx_uninstall() -> Result<(), String> {
+    restore_direct_shell();
     winrust_common::reg::delete_value(RUN_KEY, Some("rs-overlay"));
     stop_and_delete_task("rs-overlay");
     winrust_common::reg::delete_tree(RX_SWITCH);
     kill_procs(&["rs-shell.exe"]);
     kill_procs(&["rust-explorer.exe"]);
+    let bar = bar_dir().join("topbar.exe");
+    if bar.is_file() {
+        let rsh = bar_dir().join("reshell.exe");
+        if register_logon_task("topbar", &bar, "", true).is_err() {
+            let _ = winrust_common::reg::set_str(RUN_KEY, Some("topbar"), &format!("\"{}\"", bar.display()));
+        }
+        if rsh.is_file() && !logon_task("reshell", &rsh) {
+            let _ = winrust_common::reg::set_str(RUN_KEY, Some("reshell"), &format!("\"{}\"", rsh.display()));
+        }
+    }
     soft("service trim", restore_service_trim());
     let back = winrust_common::reg::get_dword(RX_STATE, "AutoRestartShell").unwrap_or(1);
     if winrust_common::reg::get_dword(WINLOGON_KEY, "AutoRestartShell") != Some(back) {

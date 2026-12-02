@@ -65,7 +65,7 @@ unsafe fn cached_key_icon(key: String, px: i32, make: impl FnOnce() -> HICON) ->
             if m.len() > 128 {
                 for (_, old) in m.drain() {
                     if !old.is_null() {
-                        DestroyIcon(old);
+                        destroy_icon_cached(old);
                     }
                 }
             }
@@ -123,14 +123,14 @@ unsafe fn load_card_icon(w: HWND) -> HICON {
                 m.retain(|&hw, &mut (_, _, _, old)| {
                     let keep = IsWindow(hw as HWND) != 0;
                     if !keep && !old.is_null() {
-                        DestroyIcon(old);
+                        destroy_icon_cached(old);
                     }
                     keep
                 });
             }
             if let Some((_, _, _, old)) = m.insert(w as usize, (pid, px, now, CopyIcon(ic))) {
                 if !old.is_null() {
-                    DestroyIcon(old);
+                    destroy_icon_cached(old);
                 }
             }
         });
@@ -168,7 +168,7 @@ pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<
 
 pub(crate) unsafe fn unregister(host: HWND, ids: &mut Vec<isize>) {
     if let Some(icons) = CARD_ICONS.with_borrow_mut(|all| all.remove(&(host as usize))) {
-        for icon in icons { if !icon.is_null() { DestroyIcon(icon); } }
+        for icon in icons { if !icon.is_null() { destroy_icon_cached(icon); } }
     }
     ids.drain(..).filter(|&id| id != 0).for_each(|id| {
         DwmUnregisterThumbnail(id);

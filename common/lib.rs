@@ -123,6 +123,44 @@ pub fn reveal(path: &str) {
     };
 }
 
+pub fn signal_named_event(name: &str) {
+    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::{OpenEventW, SetEvent}};
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    let h = with_wide(name, |w| unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, w) });
+    if !h.is_null() {
+        unsafe {
+            SetEvent(h);
+            CloseHandle(h);
+        }
+    }
+}
+
+pub fn disable_dwm_transitions(hwnd: windows_sys::Win32::Foundation::HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+    let on: u32 = 1;
+    unsafe {
+        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&on as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
+pub fn is_custom_shell_active() -> bool {
+    if !proc::pids("rs-shell.exe").is_empty() {
+        return true;
+    }
+    let user_shell = reg::get_str(r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon", "Shell");
+    let ini_map = reg::get_str(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\IniFileMapping\system.ini\boot", "Shell");
+    user_shell.is_some_and(|s| contains_ascii_ci(&s, "rs-shell"))
+        && ini_map.is_some_and(|m| m.trim_start().get(..4).is_some_and(|p| p.eq_ignore_ascii_case("usr:")))
+}
+
 pub fn signal_shell_ready() {
     use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::{OpenEventW, SetEvent}};
     const EVENT_MODIFY_STATE: u32 = 0x0002;
@@ -139,6 +177,9 @@ pub fn signal_shell_ready() {
 }
 
 pub fn wait_shell_ready() {
+    if is_custom_shell_active() {
+        return;
+    }
     use std::time::{Duration, Instant};
     use windows_sys::Win32::{
         Foundation::CloseHandle,

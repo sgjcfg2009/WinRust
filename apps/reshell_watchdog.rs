@@ -48,6 +48,12 @@ impl Guard {
 pub fn run() {
     let mut g = Guard::default();
     loop {
+        if !winrust_common::proc::pids("rs-shell.exe").is_empty() {
+            g.strikes = 0;
+            g.restarts = 0;
+            thread::sleep(Duration::from_secs(5));
+            continue;
+        }
         let bar = unsafe { FindWindowW(TOPBAR.as_ptr(), std::ptr::null()) };
         if !bar.is_null() {
             g.strikes = 0;

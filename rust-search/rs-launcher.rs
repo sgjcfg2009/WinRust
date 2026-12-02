@@ -1768,6 +1768,7 @@ fn main() {
             MessageBoxW(null_mut(), msg.as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
             return;
         }
+        winrust_common::disable_dwm_transitions(main);
 
         st(|s| {
             s.scale = scale;

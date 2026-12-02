@@ -74,7 +74,7 @@ use windows_sys::Win32::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
         Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
         SystemInformation::{GetLocalTime, GetTickCount64},
-        Threading::{OpenProcess, QueryFullProcessImageNameW, TerminateProcess},
+        Threading::{OpenProcess, QueryFullProcessImageNameW},
     },
     UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
@@ -154,6 +154,8 @@ const SNIP: u32 = WM_APP + 13;
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true);
 static KB_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const WM_META_DONE: u32 = WM_APP + 20;
+const WM_REFRESH_BAR: u32 = WM_APP + 23;
+const WM_POST_INIT: u32 = WM_APP + 22;
 const WM_REHOOK_KB: u32 = WM_APP + 50;
 
 fn rehook_kb() {
@@ -334,9 +336,9 @@ unsafe fn trayfly_pos(fw: i32, fh: i32) -> (i32, i32) {
     let (bx, bw) = bar_x_w();
     let cx = bx + layout(if vert() { axis_len() } else { bw }).apps.0 + sc(12);
     if vert() {
-        (side_x(fw), (cx - fh / 2).clamp(sc(12), GetSystemMetrics(SM_CYSCREEN) - fh - sc(12)))
+        (side_x(fw), (cx - fh / 2).clamp(sc(12), (GetSystemMetrics(SM_CYSCREEN) - fh - sc(12)).max(sc(12))))
     } else {
-        ((cx - fw / 2).clamp(sc(12), scr - fw - sc(12)), pop_y(fh))
+        ((cx - fw / 2).clamp(sc(12), (scr - fw - sc(12)).max(sc(12))), pop_y(fh))
     }
 }
 
@@ -832,11 +834,6 @@ unsafe fn place(hwnd: HWND) {
         set_work_area(if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top } });
     }
     let (x, w) = bar_x_w();
-    if dock() && i18n::style::bar_opacity() >= 100 {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
-    }
     SetWindowRgn(hwnd, null_mut(), 1);
     if vert() {
         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE);
@@ -996,10 +993,10 @@ unsafe fn lnk_icon_sz(lnk: &[u16], target: &str, sz: i32) -> HICON {
             let mut sml: HICON = null_mut();
             ExtractIconExW(wide(target).as_ptr(), 0, &mut big, &mut sml, 1);
             let icon = if sz > 20 && !big.is_null() {
-                if !sml.is_null() { DestroyIcon(sml); }
+                if !sml.is_null() { destroy_icon_cached(sml); }
                 big
             } else if !sml.is_null() {
-                if !big.is_null() { DestroyIcon(big); }
+                if !big.is_null() { destroy_icon_cached(big); }
                 sml
             } else {
                 big
@@ -1174,34 +1171,69 @@ unsafe fn save_pin_order() {
     let _ = std::fs::write(pin_order_file(), text);
 }
 
-unsafe fn pin_key(lnk: &[u16]) -> (String, String) {
-    let target = lnk_target(lnk);
-    if !target.is_empty() {
-        return (target, lnk_args(lnk).to_lowercase());
+struct LnkInfo {
+    target: String,
+    args: String,
+    aumid: String,
+}
+
+unsafe fn load_lnk_info(lnk: &[u16]) -> LnkInfo {
+    use windows::Win32::{System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc}, UI::Shell::PropertiesSystem::IPropertyStore};
+    let mut info = LnkInfo { target: String::new(), args: String::new(), aumid: String::new() };
+    let Ok(sl) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else { return info };
+    let Ok(pf) = sl.cast::<IPersistFile>() else { return info };
+    if pf.Load(PCWSTR(lnk.as_ptr()), STGM(0)).is_err() {
+        return info;
     }
-    let id = lnk_aumid(lnk).to_lowercase();
+    let mut b = [0u16; 520];
+    if sl.GetPath(&mut b, null_mut(), 0).is_ok() {
+        let path = wstr_of(&b);
+        if !path.is_empty() {
+            info.target = path.to_lowercase();
+        }
+    }
+    if info.target.is_empty() {
+        let mut idx = 0;
+        if sl.GetIconLocation(&mut b, &mut idx).is_ok() {
+            let icon = expand_env(&wstr_of(&b)).to_lowercase();
+            if icon.ends_with(".exe") {
+                info.target = icon;
+            }
+        }
+    }
+    let mut ab = [0u16; 2048];
+    if sl.GetArguments(&mut ab).is_ok() {
+        info.args = wstr_of(&ab);
+    }
+    if info.target.is_empty() {
+        if let Ok(ps) = sl.cast::<IPropertyStore>() {
+            if let Ok(v) = ps.GetValue(&AUMID_KEY) {
+                if let Ok(p) = PropVariantToStringAlloc(&v) {
+                    info.aumid = p.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(p.0 as *const _));
+                }
+            }
+        }
+    }
+    info
+}
+
+fn pin_key_from_info(info: &LnkInfo) -> (String, String) {
+    if !info.target.is_empty() {
+        return (info.target.clone(), info.args.to_lowercase());
+    }
+    let id = info.aumid.to_lowercase();
     (if id.is_empty() { id } else { format!("aumid:{id}") }, String::new())
+}
+
+unsafe fn pin_key(lnk: &[u16]) -> (String, String) {
+    pin_key_from_info(&load_lnk_info(lnk))
 }
 
 const AUMID_KEY: windows::Win32::Foundation::PROPERTYKEY = windows::Win32::Foundation::PROPERTYKEY {
     fmtid: windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
     pid: 5,
 };
-
-unsafe fn lnk_aumid(lnk: &[u16]) -> String {
-    use windows::Win32::{System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc}, UI::Shell::PropertiesSystem::IPropertyStore};
-    (|| -> Option<String> {
-        let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        sl.cast::<IPersistFile>().ok()?.Load(PCWSTR(lnk.as_ptr()), STGM(0)).ok()?;
-        let ps: IPropertyStore = sl.cast().ok()?;
-        let v = ps.GetValue(&AUMID_KEY).ok()?;
-        let p = PropVariantToStringAlloc(&v).ok()?;
-        let s = p.to_string().ok();
-        CoTaskMemFree(Some(p.0 as *const _));
-        s
-    })()
-    .unwrap_or_default()
-}
 
 unsafe fn win_aumid(h: HWND) -> String {
     use windows::Win32::{Foundation::HWND as WHWND, System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc}, UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow}};
@@ -1224,7 +1256,16 @@ fn key_line(k: &(String, String)) -> String {
     format!("{}|{}", k.0, k.1)
 }
 
-unsafe fn taskband_links() -> Vec<((String, String), PathBuf)> {
+fn fnv1a_hex(data: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+unsafe fn taskband_links() -> Vec<((String, String), PathBuf, Option<LnkInfo>)> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
     let mut n = 0u32;
     let (key, val) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband"), wide("FavoritesResolve"));
@@ -1235,30 +1276,63 @@ unsafe fn taskband_links() -> Vec<((String, String), PathBuf)> {
     if RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_BINARY, null_mut(), blob.as_mut_ptr().cast(), &mut n) != 0 {
         return vec![];
     }
-    const HEAD: [u8; 20] = [0x4C, 0, 0, 0, 0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
-    let starts: Vec<usize> = (0..blob.len().saturating_sub(HEAD.len())).filter(|&i| blob[i..i + HEAD.len()] == HEAD).collect();
     let dir = appdata_file("topbar-taskband");
     let _ = std::fs::create_dir_all(&dir);
+    let gone_str = std::fs::read_to_string(unpinned_file()).unwrap_or_default();
+    let hash_str = format!("{}-{}", fnv1a_hex(&blob), fnv1a_hex(gone_str.as_bytes()));
+    let hash_file = dir.join("blob.hash");
+    let idx_file = dir.join("index.txt");
+    if std::fs::read_to_string(&hash_file).ok().as_deref() == Some(hash_str.as_str()) {
+        if let Ok(idx_txt) = std::fs::read_to_string(&idx_file) {
+            let mut cached = Vec::new();
+            let mut all_valid = true;
+            for line in idx_txt.lines().filter(|l| !l.is_empty()) {
+                let mut parts = line.splitn(3, '\t');
+                let (Some(k0), Some(k1), Some(p)) = (parts.next(), parts.next(), parts.next()) else {
+                    all_valid = false;
+                    break;
+                };
+                let pb = PathBuf::from(p);
+                if !pb.is_file() {
+                    all_valid = false;
+                    break;
+                }
+                cached.push(((k0.to_string(), k1.to_string()), pb, None));
+            }
+            if all_valid {
+                return cached;
+            }
+        }
+    }
+
+    const HEAD: [u8; 20] = [0x4C, 0, 0, 0, 0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+    let starts: Vec<usize> = (0..blob.len().saturating_sub(HEAD.len())).filter(|&i| blob[i..i + HEAD.len()] == HEAD).collect();
     std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))).for_each(|e| {
         let _ = std::fs::remove_file(e.path());
     });
     let tmp = dir.join("tmp.lnk");
-    let gone: Vec<String> = std::fs::read_to_string(unpinned_file()).unwrap_or_default().lines().map(str::to_string).collect();
+    let gone: Vec<String> = gone_str.lines().map(str::to_string).collect();
     let mut out = vec![];
+    let mut idx_out = String::new();
     for (k, &a) in starts.iter().enumerate() {
         let b = starts.get(k + 1).copied().unwrap_or(blob.len());
         if std::fs::write(&tmp, &blob[a..b]).is_err() {
             continue;
         }
-        let key = pin_key(&wide(&tmp.to_string_lossy()));
+        let info = load_lnk_info(&wide(&tmp.to_string_lossy()));
+        let key = pin_key_from_info(&info);
         if key.0.is_empty() || gone.contains(&key_line(&key)) {
             continue;
         }
         if key.0.ends_with(".lnk") {
             let real = PathBuf::from(&key.0);
-            let rk = pin_key(&wide(&real.to_string_lossy()));
-            if real.is_file() && !rk.0.is_empty() && !gone.contains(&key_line(&rk)) {
-                out.push((rk, real));
+            if real.is_file() {
+                let rinfo = load_lnk_info(&wide(&real.to_string_lossy()));
+                let rk = pin_key_from_info(&rinfo);
+                if !rk.0.is_empty() && !gone.contains(&key_line(&rk)) {
+                    idx_out.push_str(&format!("{}\t{}\t{}\n", rk.0, rk.1, real.display()));
+                    out.push((rk, real, Some(rinfo)));
+                }
             }
             continue;
         }
@@ -1267,47 +1341,57 @@ unsafe fn taskband_links() -> Vec<((String, String), PathBuf)> {
         let h = key_line(&key).bytes().fold(5381u32, |h, c| h.wrapping_mul(33) ^ c as u32);
         let file = dir.join(format!("{stem}-{h:08x}.lnk"));
         if std::fs::copy(&tmp, &file).is_ok() {
-            out.push((key, file));
+            idx_out.push_str(&format!("{}\t{}\t{}\n", key.0, key.1, file.display()));
+            out.push((key, file, Some(info)));
         }
     }
     let _ = std::fs::remove_file(tmp);
+    let _ = std::fs::write(idx_file, idx_out);
+    let _ = std::fs::write(hash_file, hash_str);
     out
 }
 
 unsafe fn load_pins() {
     let Some(appdata) = std::env::var_os("APPDATA") else { return };
     let dir = PathBuf::from(appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
-    let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
-    files.sort();
-    files.sort_by_key(|f| std::cmp::Reverse(lnk_uses(f)));
+    let files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
+    let mut entries: Vec<(PathBuf, Vec<u16>, (String, String), Option<LnkInfo>, usize)> = files
+        .into_iter()
+        .map(|f| {
+            let w = wide(&f.to_string_lossy());
+            let info = load_lnk_info(&w);
+            let key = pin_key_from_info(&info);
+            (f, w, key, Some(info), usize::MAX)
+        })
+        .collect();
     let fav = taskband_links();
-    let key_of = |f: &PathBuf| pin_key(&wide(&f.to_string_lossy()));
-    let mut keys: Vec<_> = files.iter().map(key_of).collect();
-    for (k, f) in &fav {
-        if !keys.contains(k) {
-            keys.push(k.clone());
-            files.push(f.clone());
+    for (idx, (k, f, info)) in fav.into_iter().enumerate() {
+        if let Some(existing) = entries.iter_mut().find(|e| e.2 == k) {
+            existing.4 = idx;
+        } else {
+            let w = wide(&f.to_string_lossy());
+            entries.push((f, w, k, info, idx));
         }
     }
-    let at: HashMap<PathBuf, usize> = files.iter().cloned().zip(&keys).map(|(f, k)| (f, fav.iter().position(|(fk, _)| fk == k).unwrap_or(usize::MAX))).collect();
-    files.sort_by_key(|f| at[f]);
     let order_map: HashMap<String, usize> = std::fs::read_to_string(pin_order_file())
         .unwrap_or_default()
         .lines()
         .enumerate()
         .map(|(i, l)| (l.to_lowercase(), i))
         .collect();
-    files.sort_by_cached_key(|f| {
-        let name = f.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-        order_map.get(&name).copied().unwrap_or(usize::MAX)
+    entries.sort_by(|a, b| {
+        let oa = order_map.get(&a.0.file_name().unwrap_or_default().to_string_lossy().to_lowercase()).copied().unwrap_or(usize::MAX);
+        let ob = order_map.get(&b.0.file_name().unwrap_or_default().to_string_lossy().to_lowercase()).copied().unwrap_or(usize::MAX);
+        oa.cmp(&ob)
+            .then_with(|| a.4.cmp(&b.4))
+            .then_with(|| lnk_uses(&b.0).cmp(&lnk_uses(&a.0)))
+            .then_with(|| a.0.cmp(&b.0))
     });
-    for f in files {
-        let lnk = wide(&f.to_string_lossy());
-        let target = lnk_target(&lnk);
-        let target = fix_msix_pin(&lnk, &target).unwrap_or(target);
+    for (_, lnk, _, info, _) in entries {
+        let info = info.unwrap_or_else(|| load_lnk_info(&lnk));
+        let target = fix_msix_pin(&lnk, &info.target).unwrap_or(info.target);
         let icon = lnk_icon(&lnk, &target);
-        let args = lnk_args(&lnk);
-        PINS.with_borrow_mut(|p| p.push(Pin { lnk, target, args, icon }));
+        PINS.with_borrow_mut(|p| p.push(Pin { lnk, target, args: info.args, icon }));
     }
     let marker = appdata_file("topbar-explorer-pin.txt");
     let rx = std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe"));
@@ -1481,16 +1565,20 @@ unsafe fn queue_badge_refresh(w: HWND) {
     let _ = meta_worker().send((w as usize, pid, exe, icon_px()));
 }
 
-unsafe fn hide_stub(w: HWND) {
-    let mut r: RECT = zeroed();
-    if IsIconic(w) != 0 && GetWindowRect(w, &mut r) != 0 && r.left > -30000 {
-        SetWindowPos(w, null_mut(), -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+unsafe fn register_taskman(hwnd: HWND) {
+    if let Some(f) = GetProcAddress(GetModuleHandleW(wide("user32.dll").as_ptr()), b"SetTaskmanWindow\0".as_ptr()) {
+        std::mem::transmute::<_, unsafe extern "system" fn(HWND) -> i32>(f)(hwnd);
     }
 }
 
-fn refresh() {
-    refresh_windows();
-    refresh_status();
+unsafe fn hide_stub(w: HWND) {
+    let mut r: RECT = zeroed();
+    if IsIconic(w) != 0 && GetWindowRect(w, &mut r) != 0 && r.left > -30000 {
+        let (bw, bh) = (r.right - r.left, r.bottom - r.top);
+        if bw > 0 && bh > 0 && bw < 300 && bh < 80 {
+            SetWindowPos(w, null_mut(), -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+    }
 }
 
 fn refresh_windows() {
@@ -1505,7 +1593,7 @@ unsafe fn prune_tapps() {
         t.retain(|x| {
             let alive = IsWindow(x.hwnd) != 0;
             if !alive && !x.icon.is_null() {
-                DestroyIcon(x.icon);
+                destroy_icon_cached(x.icon);
             }
             alive
         });
@@ -1525,7 +1613,9 @@ fn refresh_status() {
         BAT.set(if ok { (p.BatteryLifePercent as i32, p.ACLineStatus == 1) } else { (-1, false) });
         let up = !find_other("Shell_TrayWnd").is_null();
         if EXPLORER_UP.swap(up, Relaxed) && !up {
-            place(BAR.load(Relaxed) as HWND);
+            let bar = BAR.load(Relaxed) as HWND;
+            register_taskman(bar);
+            place(bar);
             announce();
         }
         if n == 4 && TAPPS.with_borrow(|t| t.is_empty()) {
@@ -1533,7 +1623,9 @@ fn refresh_status() {
         }
         request_status(n % 3 == 0);
         prune_tapps();
-        SetWindowPos(HOST.get(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if !up || n % 5 == 0 {
+            SetWindowPos(HOST.get(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
 }
 
@@ -1968,26 +2060,49 @@ pub(crate) unsafe fn stroke_round(dc: HDC, r: RECT, c: u32, a: u8, rad: i32, wid
     }
 }
 
-pub(crate) unsafe fn draw_icon(dc: HDC, x: i32, y: i32, sz: i32, ic: HICON) {
-    if ic.is_null() || sz <= 0 {
+thread_local! {
+    static ICON_BMP_CACHE: RefCell<HashMap<(usize, i32), isize>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) unsafe fn evict_icon_cache(ic: HICON) {
+    if ic.is_null() {
         return;
     }
-    let fg = FRAME_G.get();
-    let owned = fg.is_null();
-    let g = if !owned {
-        fg
-    } else {
-        let mut gp: *mut GpGraphics = null_mut();
-        if GdipCreateFromHDC(dc, &mut gp) != 0 || gp.is_null() {
-            DrawIconEx(dc, x, y, ic, sz, sz, 0, null_mut(), DI_NORMAL);
-            return;
-        }
-        GdipSetSmoothingMode(gp, SmoothingModeAntiAlias);
-        GdipSetPixelOffsetMode(gp, PixelOffsetModeHalf);
-        GdipSetInterpolationMode(gp, InterpolationModeHighQualityBicubic);
-        gp
-    };
-    let mut drawn = false;
+    let key_ptr = ic as usize;
+    ICON_BMP_CACHE.with_borrow_mut(|m| {
+        m.retain(|&(ptr, _), &mut bmp| {
+            if ptr == key_ptr {
+                GdipDisposeImage(bmp as *mut GpImage);
+                false
+            } else {
+                true
+            }
+        });
+    });
+}
+
+pub(crate) unsafe fn destroy_icon_cached(ic: HICON) {
+    if !ic.is_null() {
+        evict_icon_cache(ic);
+        DestroyIcon(ic);
+    }
+}
+
+unsafe fn rasterize_icon_bitmap(dc: HDC, ic: HICON, sz: i32) -> *mut GpBitmap {
+    let mut dst_bmp: *mut GpBitmap = null_mut();
+    if GdipCreateBitmapFromScan0(sz, sz, 0, 0x000E_200B, null(), &mut dst_bmp) != 0 || dst_bmp.is_null() {
+        return null_mut();
+    }
+    let mut cg: *mut GpGraphics = null_mut();
+    if GdipGetImageGraphicsContext(dst_bmp as *mut GpImage, &mut cg) != 0 || cg.is_null() {
+        GdipDisposeImage(dst_bmp as *mut GpImage);
+        return null_mut();
+    }
+    GdipSetSmoothingMode(cg, SmoothingModeAntiAlias);
+    GdipSetPixelOffsetMode(cg, PixelOffsetModeHalf);
+    GdipSetInterpolationMode(cg, InterpolationModeHighQualityBicubic);
+
+    let mut rendered = false;
     let mut ii: ICONINFO = zeroed();
     if GetIconInfo(ic, &mut ii) != 0 {
         if !ii.hbmColor.is_null() {
@@ -2034,11 +2149,11 @@ pub(crate) unsafe fn draw_icon(dc: HDC, x: i32, y: i32, sz: i32, ic: HICON) {
                                     }
                                 }
                             }
-                            let mut bmp: *mut GpBitmap = null_mut();
-                            if GdipCreateBitmapFromScan0(bw, bh, bw * 4, 0x000E_200B, px.as_ptr() as *const u8, &mut bmp) == 0 && !bmp.is_null() {
-                                GdipDrawImageRectI(g, bmp as *mut GpImage, x, y, sz, sz);
-                                GdipDisposeImage(bmp as *mut GpImage);
-                                drawn = true;
+                            let mut src_bmp: *mut GpBitmap = null_mut();
+                            if GdipCreateBitmapFromScan0(bw, bh, bw * 4, 0x000E_200B, px.as_ptr() as *const u8, &mut src_bmp) == 0 && !src_bmp.is_null() {
+                                GdipDrawImageRectI(cg, src_bmp as *mut GpImage, 0, 0, sz, sz);
+                                GdipDisposeImage(src_bmp as *mut GpImage);
+                                rendered = true;
                             }
                         }
                     }
@@ -2050,18 +2165,62 @@ pub(crate) unsafe fn draw_icon(dc: HDC, x: i32, y: i32, sz: i32, ic: HICON) {
             DeleteObject(ii.hbmMask);
         }
     }
-    if !drawn {
-        let mut bmp: *mut GpBitmap = null_mut();
-        if GdipCreateBitmapFromHICON(ic, &mut bmp) == 0 && !bmp.is_null() {
-            GdipDrawImageRectI(g, bmp as *mut GpImage, x, y, sz, sz);
-            GdipDisposeImage(bmp as *mut GpImage);
-        } else {
-            if owned {
-                GdipDeleteGraphics(g);
-            }
+    if !rendered {
+        let mut src_bmp: *mut GpBitmap = null_mut();
+        if GdipCreateBitmapFromHICON(ic, &mut src_bmp) == 0 && !src_bmp.is_null() {
+            GdipDrawImageRectI(cg, src_bmp as *mut GpImage, 0, 0, sz, sz);
+            GdipDisposeImage(src_bmp as *mut GpImage);
+            rendered = true;
+        }
+    }
+    GdipDeleteGraphics(cg);
+    if rendered {
+        dst_bmp
+    } else {
+        GdipDisposeImage(dst_bmp as *mut GpImage);
+        null_mut()
+    }
+}
+
+pub(crate) unsafe fn draw_icon(dc: HDC, x: i32, y: i32, sz: i32, ic: HICON) {
+    if ic.is_null() || sz <= 0 {
+        return;
+    }
+    let fg = FRAME_G.get();
+    let owned = fg.is_null();
+    let g = if !owned {
+        fg
+    } else {
+        let mut gp: *mut GpGraphics = null_mut();
+        if GdipCreateFromHDC(dc, &mut gp) != 0 || gp.is_null() {
             DrawIconEx(dc, x, y, ic, sz, sz, 0, null_mut(), DI_NORMAL);
             return;
         }
+        GdipSetSmoothingMode(gp, SmoothingModeAntiAlias);
+        GdipSetPixelOffsetMode(gp, PixelOffsetModeHalf);
+        GdipSetInterpolationMode(gp, InterpolationModeHighQualityBicubic);
+        gp
+    };
+    let key = (ic as usize, sz);
+    let mut cached = ICON_BMP_CACHE.with_borrow(|m| m.get(&key).copied().unwrap_or(0)) as *mut GpBitmap;
+    if cached.is_null() {
+        cached = rasterize_icon_bitmap(dc, ic, sz);
+        if !cached.is_null() {
+            ICON_BMP_CACHE.with_borrow_mut(|m| {
+                if m.len() >= 256 {
+                    for &old in m.values() {
+                        GdipDisposeImage(old as *mut GpImage);
+                    }
+                    m.clear();
+                }
+                m.insert(key, cached as isize);
+            });
+        }
+    }
+    if !cached.is_null() {
+        GdipDrawImageRectI(g, cached as *mut GpImage, x, y, sz, sz);
+    } else {
+        DrawIconEx(dc, x, y, ic, sz, sz, 0, null_mut(), DI_NORMAL);
     }
     if owned {
         GdipDeleteGraphics(g);
@@ -2100,7 +2259,14 @@ pub(crate) unsafe fn text_box(dc: HDC, s: &str, mut r: RECT, c: u32, dt_flags: u
         let stride = TEXT_BUF.get().3;
         if !bmp.is_null() && !src_bits.is_null() {
             let src_mut = std::slice::from_raw_parts_mut(src_bits as *mut u32, (stride * rh) as usize);
-            src_mut.fill(0);
+            if rw == stride {
+                src_mut.fill(0);
+            } else {
+                for yy in 0..rh as usize {
+                    let row_off = yy * stride as usize;
+                    src_mut[row_off..row_off + rw as usize].fill(0);
+                }
+            }
             let font = GetCurrentObject(dc, OBJ_FONT as u32);
             let of = SelectObject(mem, font);
             SetBkMode(mem, TRANSPARENT as i32);
@@ -2109,26 +2275,33 @@ pub(crate) unsafe fn text_box(dc: HDC, s: &str, mut r: RECT, c: u32, dt_flags: u
             with_wide(s, |ws| DrawTextW(mem, ws, -1, &mut lr, dt_flags));
             GdiFlush();
             let (cr, cg, cb) = ((c & 255) as u32, ((c >> 8) & 255) as u32, ((c >> 16) & 255) as u32);
+            let opaque_px = (255u32 << 24) | (cr << 16) | (cg << 8) | cb;
             let src = std::slice::from_raw_parts(src_bits as *const u32, (stride * rh) as usize);
             let dst = std::slice::from_raw_parts_mut(dst_bits, (dst_w * dst_h) as usize);
             for yy in 0..rh {
                 let dy = r.top + yy;
                 if dy < 0 || dy >= dst_h { continue; }
+                let row_src = (yy * stride) as usize;
+                let row_dst = (dy * dst_w) as usize;
                 for xx in 0..rw {
+                    let p = src[row_src + xx as usize];
+                    if p == 0 { continue; }
                     let dx = r.left + xx;
                     if dx < 0 || dx >= dst_w { continue; }
-                    let p = src[(yy * stride + xx) as usize];
                     let a = (((p & 255) * 29 + ((p >> 8) & 255) * 150 + ((p >> 16) & 255) * 77) >> 8).min(255);
                     if a == 0 { continue; }
+                    if a == 255 {
+                        dst[row_dst + dx as usize] = opaque_px;
+                        continue;
+                    }
                     let inv = 255 - a;
-                    let idx = (dy * dst_w + dx) as usize;
-                    let dp = dst[idx];
+                    let dp = dst[row_dst + dx as usize];
                     let (da, dr, dg, db) = ((dp >> 24) & 255, (dp >> 16) & 255, (dp >> 8) & 255, dp & 255);
                     let oa = a + (da * inv + 127) / 255;
                     let or_ = (cr * a + dr * inv + 127) / 255;
                     let og_ = (cg * a + dg * inv + 127) / 255;
                     let ob_ = (cb * a + db * inv + 127) / 255;
-                    dst[idx] = (oa << 24) | (or_ << 16) | (og_ << 8) | ob_;
+                    dst[row_dst + dx as usize] = (oa << 24) | (or_ << 16) | (og_ << 8) | ob_;
                 }
             }
             SelectObject(mem, of);
@@ -2268,12 +2441,12 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
             if known() {
                 InvalidateRect(bar, null(), 0);
             } else if !WIN_DIRTY.replace(true) {
-                SetTimer(bar, 8, 60, None);
+                SetTimer(bar, 8, 30, None);
             }
         }
         0x0016 | 0x0017 | 0x8017 | 0x8018 => {
             if !WIN_DIRTY.replace(true) {
-                SetTimer(bar, 8, 60, None);
+                SetTimer(bar, 8, 30, None);
             }
         }
         _ => {}
@@ -2983,6 +3156,36 @@ fn windows_count(n: usize) -> String {
     format!("{n} {}", if n == 1 { "window" } else { "windows" })
 }
 
+unsafe fn resolve_kill_pids(wins: &[HWND]) -> Vec<u32> {
+    let mut pids: Vec<u32> = Vec::with_capacity(wins.len());
+    let core_cls = wide("Windows.UI.Core.CoreWindow");
+    for &w in wins {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, &mut pid);
+        if exe_of(w).ends_with("applicationframehost.exe") {
+            let mut found_uwp = false;
+            let mut core = FindWindowExW(w, null_mut(), core_cls.as_ptr(), null());
+            while !core.is_null() {
+                let mut cpid = 0u32;
+                GetWindowThreadProcessId(core, &mut cpid);
+                if cpid != 0 && cpid != pid {
+                    pids.push(cpid);
+                    found_uwp = true;
+                }
+                core = FindWindowExW(w, core, core_cls.as_ptr(), null());
+            }
+            if !found_uwp && pid != 0 {
+                pids.push(pid);
+            }
+        } else if pid != 0 {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
 unsafe fn app_menu(hwnd: HWND, h: i32) {
     #[derive(Clone, Copy)]
     enum A {
@@ -3073,24 +3276,34 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
             Some(A::Start) => fly::start_toggle(&launch),
             Some(A::Close) => wins.iter().for_each(|&w| close_window(w)),
             Some(A::Kill) => {
-                let mut pids: Vec<u32> = wins
-                    .iter()
-                    .map(|&w| {
-                        let mut pid = 0u32;
-                        GetWindowThreadProcessId(w, &mut pid);
-                        pid
-                    })
-                    .collect();
-                pids.sort_unstable();
-                pids.dedup();
-                for pid in pids {
-                    let p = OpenProcess(1, 0, pid);
-                    if p.is_null() || TerminateProcess(p, 1) == 0 {
-                        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/F /T /PID {pid}")).as_ptr(), null(), SW_HIDE);
-                    }
-                    if !p.is_null() {
-                        CloseHandle(p);
-                    }
+                let pids = resolve_kill_pids(&wins);
+                if !pids.is_empty() {
+                    thread::spawn(move || {
+                        let survivors = winrust_common::proc::kill_tree(&pids, 400);
+                        if !survivors.is_empty() {
+                            let mut tk_args = vec!["/F".to_string(), "/T".to_string()];
+                            for pid in &survivors {
+                                tk_args.push("/PID".to_string());
+                                tk_args.push(pid.to_string());
+                            }
+                            let ran_direct = Command::new("taskkill.exe")
+                                .args(&tk_args)
+                                .creation_flags(NO_WINDOW)
+                                .output()
+                                .is_ok_and(|o| o.status.success());
+                            if !ran_direct {
+                                let arg_line = tk_args.join(" ");
+                                unsafe {
+                                    ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&arg_line).as_ptr(), null(), SW_HIDE);
+                                }
+                                thread::sleep(std::time::Duration::from_millis(250));
+                            }
+                        }
+                        let bar = BAR.load(Relaxed) as HWND;
+                        if !bar.is_null() {
+                            unsafe { PostMessageW(bar, WM_REFRESH_BAR, 0, 0) };
+                        }
+                    });
                 }
             }
             None => {}
@@ -3115,7 +3328,7 @@ unsafe fn unpin(i: usize) {
         let _ = std::fs::write(unpinned_file(), t);
     }
     let _ = std::fs::remove_file(String::from_utf16_lossy(&p.lnk[..n]));
-    DestroyIcon(p.icon);
+    destroy_icon_cached(p.icon);
 }
 
 unsafe fn lnk_args(lnk: &[u16]) -> String {
@@ -3295,7 +3508,7 @@ unsafe fn start_menu() {
 }
 
 unsafe extern "system" fn snap_proc(_: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, w: HWND, id: i32, _: i32, _: u32, _: u32) {
-    if GetAsyncKeyState(VK_LBUTTON as i32) >= 0 {
+    if EXPLORER_UP.load(Relaxed) || GetAsyncKeyState(VK_LBUTTON as i32) >= 0 {
         return;
     }
     if id != 0 || w.is_null() || IsWindowVisible(w) == 0 || GetWindowLongW(w, GWL_STYLE) as u32 & WS_THICKFRAME == 0 || IsZoomed(w) != 0 {
@@ -3609,13 +3822,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             refresh_windows();
             repaint_if_changed(hwnd);
         }
+        WM_REFRESH_BAR => {
+            refresh_windows();
+            prune_tapps();
+            repaint_if_changed(hwnd);
+            InvalidateRect(hwnd, null(), 0);
+        }
+        WM_POST_INIT => {
+            import_from_explorer();
+            announce();
+        }
         WM_TIMER => {
             let was_exp = EXPLORER_UP.load(Relaxed);
             let tb = find_other("Shell_TrayWnd");
             if !tb.is_null() && IsWindowVisible(tb) != 0 {
                 hide_taskbar();
             }
-            refresh();
+            refresh_status();
+            if TICK.get() % 5 == 0 {
+                refresh_windows();
+            }
             let now_exp = EXPLORER_UP.load(Relaxed);
             if was_exp && !now_exp {
                 let host = HOST.get();
@@ -3682,7 +3908,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 fly::context_menu(x);
             } else if h >= 1 {
                 fly::close();
-                SetForegroundWindow(hwnd);
                 app_menu(hwnd, h);
             } else {
                 click(h, false, false);
@@ -3804,6 +4029,7 @@ fn main() {
         if m.is_null() || GetLastError() == ERROR_ALREADY_EXISTS || !FindWindowW(wide("topbar").as_ptr(), null()).is_null() {
             return;
         }
+        winrust_common::proc::enable_debug_privilege();
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let mut mm: MINIMIZEDMETRICS = zeroed();
         mm.cbSize = size_of::<MINIMIZEDMETRICS>() as u32;
@@ -3824,13 +4050,13 @@ fn main() {
         SHOWN.set(std::fs::read_to_string(appdata_file("topbar-tray.txt")).ok().map(|s| s.lines().map(str::to_string).collect()));
         load_pins();
         fly::init(GetModuleHandleW(null()));
-        fly::spawn_load_apps();
         thread::spawn(winrust_common::mem::auto_loop);
         let hi = GetModuleHandleW(null());
         let class = wide("topbar");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
+        winrust_common::disable_dwm_transitions(hwnd);
         winrust_common::wait_shell_ready();
         let tc = wide("Shell_TrayWnd");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hi, lpszClassName: tc.as_ptr(), ..zeroed() });
@@ -3848,32 +4074,37 @@ fn main() {
         let fc = wide("topbar_trayfly");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(fly_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: fc.as_ptr(), ..zeroed() });
         TRAYFLY.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, fc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
+        winrust_common::disable_dwm_transitions(TRAYFLY.get());
         let tipc = wide("topbar_tip");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tip_proc), hInstance: hi, lpszClassName: tipc.as_ptr(), ..zeroed() });
         TIPWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, tipc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
+        winrust_common::disable_dwm_transitions(TIPWND.get());
         let swc = wide("topbar_alttab");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(sw_proc), hInstance: hi, lpszClassName: swc.as_ptr(), ..zeroed() });
         SWWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, swc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
+        winrust_common::disable_dwm_transitions(SWWND.get());
         let pvc = wide("topbar_preview");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(thumbs::pv_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: pvc.as_ptr(), ..zeroed() });
         thumbs::PVWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, pvc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
+        winrust_common::disable_dwm_transitions(thumbs::PVWND.get());
         OLD_STATE.set(remember_taskbar_state());
         appbar_new(hwnd);
         if find_other("Shell_TrayWnd").is_null() {
-            if let Some(f) = GetProcAddress(GetModuleHandleW(wide("user32.dll").as_ptr()), b"SetTaskmanWindow\0".as_ptr()) {
-                std::mem::transmute::<_, unsafe extern "system" fn(HWND) -> i32>(f)(hwnd);
-            }
+            register_taskman(hwnd);
         }
         RegisterShellHookWindow(hwnd);
         hide_taskbar();
         place(hwnd);
-        refresh();
-        import_from_explorer();
-        announce();
-        SetTimer(hwnd, 1, 1000, None);
+        refresh_windows();
         BAR.store(hwnd as isize, Relaxed);
-        RegisterHotKey(hwnd, 99, (MOD_WIN | MOD_NOREPEAT) as u32, 0x57);
         bar_step(hwnd);
+        UpdateWindow(hwnd);
+        winrust_common::signal_named_event("Local\\WinRust-BarReady");
+        refresh_status();
+        PostMessageW(hwnd, WM_POST_INIT, 0, 0);
+        fly::spawn_load_apps();
+        SetTimer(hwnd, 1, 1000, None);
+        RegisterHotKey(hwnd, 99, (MOD_WIN | MOD_NOREPEAT) as u32, 0x57);
         fs_update(hwnd);
         let h1 = windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000B, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0);
         WIN_HOOKS.with_borrow_mut(|hooks| {

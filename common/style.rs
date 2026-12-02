@@ -705,6 +705,17 @@ mod tests {
         assert_eq!(Side::parse(""), Side::Bottom);
         assert_eq!(Side::parse("top"), Side::Bottom);
     }
+
+    #[test]
+    fn work_insets_match_bar_geometry() {
+        assert_eq!(work_insets_for(Style::Normal, Side::Bottom, 1, false, 1.0), (0, 0, 0, 48));
+        assert_eq!(work_insets_for(Style::Normal, Side::Bottom, 0, false, 1.25), (0, 0, 0, 42));
+        assert_eq!(work_insets_for(Style::Tiling, Side::Bottom, 1, false, 1.0), (0, 48, 0, 0));
+        assert_eq!(work_insets_for(Style::Normal, Side::Left, 1, false, 1.0), (60, 0, 0, 0));
+        assert_eq!(work_insets_for(Style::Normal, Side::Right, 2, false, 1.0), (0, 0, 68, 0));
+        assert_eq!(work_insets_for(Style::Dock, Side::Bottom, 1, false, 1.0), (0, 0, 0, 0));
+        assert_eq!(work_insets_for(Style::Normal, Side::Bottom, 1, true, 1.0), (0, 0, 0, 0));
+    }
 }
 
 static SIZE: AtomicU8 = AtomicU8::new(u8::MAX);
@@ -735,4 +746,27 @@ pub fn alttab_per_monitor() -> bool {
 
 pub fn set_alttab_per_monitor(on: bool) {
     store_bool(&MON, "alttab-monitor.txt", on);
+}
+
+pub fn work_insets_for(s: Style, sd: Side, bsize: u8, hide: bool, scale: f32) -> (i32, i32, i32, i32) {
+    let vert = sd != Side::Bottom;
+    let dock = s == Style::Dock && !vert;
+    let at_top = s == Style::Tiling && !vert;
+    if dock || hide {
+        return (0, 0, 0, 0);
+    }
+    let sc = |v: i32| (v as f32 * scale) as i32;
+    let d = [-14, 0, 8][bsize as usize % 3];
+    let strip = if vert { sc(60 + d) } else { sc(48 + d) };
+    if vert {
+        if sd == Side::Left { (strip, 0, 0, 0) } else { (0, 0, strip, 0) }
+    } else if at_top {
+        (0, strip, 0, 0)
+    } else {
+        (0, 0, 0, strip)
+    }
+}
+
+pub fn expected_work_insets(scale: f32) -> (i32, i32, i32, i32) {
+    work_insets_for(style(), side(), bar_size(), autohide(), scale)
 }

@@ -472,6 +472,14 @@ fn start_apps_watcher(dirs: &[PathBuf]) {
 
 pub fn spawn_load_apps() {
     std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        winrust_common::set_background_io_thread();
+        load_apps();
+    });
+}
+
+pub fn spawn_load_apps_now() {
+    std::thread::spawn(|| {
         winrust_common::set_background_io_thread();
         load_apps();
     });
@@ -1490,13 +1498,13 @@ pub fn toggle(k: Kind) {
                 START_ALL.set(false);
                 START_CTX.set(None);
                 if APPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-                    spawn_load_apps();
+                    spawn_load_apps_now();
                 }
             }
             _ => {}
         }
         let (bw, bh) = size(k);
-        let s_eff = if k == Kind::Quick { quick_fit_scale() } else { winrust_common::ui::fit_scale(bw, bh, SCALE.get(), sc(16), sc(64)) };
+        let s_eff = if k == Kind::Quick { quick_fit_scale() } else if k == Kind::Menu { SCALE.get() } else { winrust_common::ui::fit_scale(bw, bh, SCALE.get(), sc(16), sc(64)) };
         let (mut w, mut h) = ((bw as f32 * s_eff).round() as i32, (bh as f32 * s_eff).round() as i32);
         let wa = winrust_common::ui::work_area();
         let (sw, sh) = ((wa.right - wa.left).max(240), (wa.bottom - wa.top).max(220));
@@ -1522,6 +1530,7 @@ pub fn toggle(k: Kind) {
         if hw.is_null() || IsWindow(hw) == 0 {
             let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED;
             hw = CreateWindowExW(ex, class.as_ptr(), null(), WS_POPUP, x, fy, w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            winrust_common::disable_dwm_transitions(hw);
             for m in [WM_DROPFILES, 0x49, WM_COPYDATA] {
                 ChangeWindowMessageFilterEx(hw, m, MSGFLT_ALLOW, null_mut());
             }
@@ -1546,7 +1555,11 @@ pub fn toggle(k: Kind) {
             force_fg(hw);
         }
         OPENING.set(false);
-        SetTimer(hw, 1, 1000, None);
+        if matches!(k, Kind::Wifi | Kind::Widgets | Kind::Quick) {
+            SetTimer(hw, 1, 1000, None);
+        } else {
+            KillTimer(hw, 1);
+        }
     }
 }
 

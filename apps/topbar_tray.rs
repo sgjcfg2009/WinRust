@@ -313,7 +313,7 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
         t.retain(|x| {
             let alive = IsWindow(x.hwnd) != 0;
             if !alive && !x.icon.is_null() {
-                DestroyIcon(x.icon);
+                destroy_icon_cached(x.icon);
             }
             alive
         });
@@ -326,7 +326,7 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
             (2, Some(i)) => {
                 let removed = t.remove(i);
                 if !removed.icon.is_null() {
-                    DestroyIcon(removed.icon);
+                    destroy_icon_cached(removed.icon);
                 }
             }
             (4, Some(i)) if d.len() >= 812 => t[i].ver = u(808),
@@ -369,7 +369,7 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
                     let ic = copy_or_extract_icon(raw, h, exe_ref);
                     if !ic.is_null() {
                         if !x.icon.is_null() {
-                            DestroyIcon(x.icon);
+                            destroy_icon_cached(x.icon);
                         }
                         x.icon = ic;
                     }

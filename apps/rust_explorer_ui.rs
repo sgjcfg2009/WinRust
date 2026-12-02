@@ -2,7 +2,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use std::{cell::Cell, collections::HashMap, path::Path};
-use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System::SystemInformation::GetTickCount64, UI::Input::KeyboardAndMouse::{GetFocus, ReleaseCapture, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent}};
+use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System::SystemInformation::GetTickCount64, UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, ReleaseCapture, SetCapture, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent}};
 
 pub use winrust_common::style::{pal, ui_face};
 pub fn listbg() -> u32 { if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, pal().text, 0.015) } }
@@ -79,6 +79,8 @@ pub fn init_scale() {
     }
 }
 
+pub fn scale() -> f32 { SCALE.get() }
+
 pub fn sc(v: i32) -> i32 { (v as f32 * SCALE.get()).round() as i32 }
 
 fn now() -> u64 { unsafe { GetTickCount64() } }
@@ -148,7 +150,7 @@ pub unsafe fn on_dpi_changed(h: HWND, wp: WPARAM, lp: LPARAM) {
     let r = &*(lp as *const RECT);
     SetWindowPos(h, ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
     if !list.is_null() {
-        fit_columns(list);
+        InvalidateRect(list, ptr::null(), 0);
     }
 }
 
@@ -185,26 +187,16 @@ pub fn style_list(list: HWND) {
     unsafe {
         let light = winrust_common::style::style().light();
         SetWindowTheme(list, w(if light { "Explorer" } else { "DarkMode_Explorer" }).as_ptr(), ptr::null());
-        let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
-        SetWindowTheme(hdr, w(if light { "ItemsView" } else { "DarkMode_ItemsView" }).as_ptr(), ptr::null());
         for (m, c) in [(LVM_SETBKCOLOR, listbg()), (LVM_SETTEXTBKCOLOR, listbg()), (LVM_SETTEXTCOLOR, pal().text)] { SendMessageW(list, m, 0, c as isize); }
         let old_f = SendMessageW(list, WM_GETFONT, 0, 0);
         SendMessageW(list, WM_SETFONT, font(14, 400, ui_face()) as usize, 1);
         if old_f != 0 { DeleteObject(old_f as HGDIOBJ); }
-        row_height(list, true);
         SetWindowSubclass(list, Some(list_sub), 1, 0);
     }
 }
 
 pub const ROW_H: i32 = 36;
-
-pub fn row_height(list: HWND, on: bool) {
-    unsafe {
-        let il = if on { ImageList_Create(1, sc(ROW_H), ILC_COLOR32, 1, 1) as isize } else { 0 };
-        let old = SendMessageW(list, LVM_SETIMAGELIST, LVSIL_STATE as usize, il);
-        if old != 0 { ImageList_Destroy(old as _); }
-    }
-}
+const HDR_H: i32 = 30;
 
 struct BackBuf {
     dc: HDC,
@@ -248,7 +240,15 @@ thread_local! {
     static CHROME_BUF: RefCell<BackBuf> = const { RefCell::new(BackBuf::new()) };
     static NAV_BUF: RefCell<BackBuf> = const { RefCell::new(BackBuf::new()) };
     static PC_BUF: RefCell<BackBuf> = const { RefCell::new(BackBuf::new()) };
+    static DETAILS_BUF: RefCell<BackBuf> = const { RefCell::new(BackBuf::new()) };
     static ICON_BUF: RefCell<BackBuf> = const { RefCell::new(BackBuf::new()) };
+    static DETAILS_SEL: RefCell<std::collections::HashSet<usize>> = RefCell::new(std::collections::HashSet::new());
+    static DETAILS_FOCUS: Cell<isize> = const { Cell::new(-1) };
+    static DETAILS_ANCHOR: Cell<isize> = const { Cell::new(-1) };
+    static DETAILS_SCROLL: Cell<i32> = const { Cell::new(0) };
+    static DETAILS_HDR_HOT: Cell<i8> = const { Cell::new(-1) };
+    static DETAILS_DRAG: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    static DETAILS_SBAR: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     static CHROME_FONTS: Cell<[isize; 3]> = const { Cell::new([0; 3]) };
     static NAV_FONTS: Cell<[isize; 3]> = const { Cell::new([0; 3]) };
     static PC_FONTS: Cell<[isize; 4]> = const { Cell::new([0; 4]) };
@@ -262,22 +262,7 @@ thread_local! {
     static PC_INFO: RefCell<HashMap<String, (String, Option<(u64, u64)>, i32)>> = RefCell::new(HashMap::new());
 }
 
-unsafe fn clear_sel(list: HWND) {
-    let mut it: LVITEMW = std::mem::zeroed();
-    it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
-    SendMessageW(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize);
-}
 
-unsafe fn is_empty_hit(list: HWND, x: i32, y: i32) -> bool {
-    let mut cr: RECT = std::mem::zeroed();
-    GetClientRect(list, &mut cr);
-    if x < sc(8) || x >= cr.right - sc(16) { return true; }
-    let mut ht: LVHITTESTINFO = std::mem::zeroed();
-    ht.pt = POINT { x, y };
-    let i = SendMessageW(list, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
-    if i < 0 { return true; }
-    ST.with(|c| c.try_borrow().ok().is_some_and(|s| !s.thumbs && s.rows.get(i as usize).is_some_and(|r| r.hdr)))
-}
 
 struct RenameDlg {
     bg_brush: HBRUSH,
@@ -333,23 +318,28 @@ pub unsafe fn start_rename(owner: HWND, list: HWND, idx: usize) {
         Some((r.name.clone(), r.dir, st.thumbs))
     });
     let Some((old_name, is_dir, thumbs)) = info else { return };
-    SendMessageW(list, LVM_ENSUREVISIBLE, idx, 0);
+    if !thumbs && !crate::desk() {
+        details_ensure_visible(list, idx);
+    } else {
+        SendMessageW(list, LVM_ENSUREVISIBLE, idx, 0);
+    }
 
     let mut pt = POINT { x: 0, y: 0 };
     let mut box_w = sc(260);
     let mut box_h = sc(28);
     if !thumbs && !crate::desk() {
-        let mut ir = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
-        if SendMessageW(list, LVM_GETITEMRECT, idx, &mut ir as *mut _ as isize) != 0 {
-            let cw0 = SendMessageW(list, LVM_GETCOLUMNWIDTH, 0, 0) as i32;
-            let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
-            let (mut iw, mut ih) = (sc(16), sc(16));
-            if himl != 0 { ImageList_GetIconSize(himl as _, &mut iw, &mut ih); }
-            let tx = ir.left + sc(16) + iw + sc(12) - sc(6);
-            pt = POINT { x: tx, y: ir.top + sc(4) };
-            box_w = (ir.left + cw0 - sc(8) - tx).clamp(sc(120), sc(480));
-            box_h = (ir.bottom - ir.top - sc(8)).max(sc(24));
-        }
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(list, &mut cr);
+        let cw0 = col_widths(cr.right)[0];
+        let rh = sc(ROW_H);
+        let y = sc(HDR_H) + idx as i32 * rh - DETAILS_SCROLL.get();
+        let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
+        let (mut iw, mut ih) = (sc(16), sc(16));
+        if himl != 0 { ImageList_GetIconSize(himl as _, &mut iw, &mut ih); }
+        let tx = sc(16) + iw + sc(12) - sc(6);
+        pt = POINT { x: tx, y: y + sc(4) };
+        box_w = (cw0 - sc(8) - tx).clamp(sc(120), sc(480));
+        box_h = (rh - sc(8)).max(sc(24));
     } else {
         let mut ir = RECT { left: LVIR_LABEL as i32, ..std::mem::zeroed() };
         if SendMessageW(list, LVM_GETITEMRECT, idx, &mut ir as *mut _ as isize) != 0 {
@@ -402,6 +392,7 @@ pub unsafe fn start_rename(owner: HWND, list: HWND, idx: usize) {
         return;
     }
     SetWindowLongPtrW(dlg, GWLP_USERDATA, &mut dlg_st as *mut RenameDlg as isize);
+    winrust_common::disable_dwm_transitions(dlg);
     let _ = windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(dlg, 33, &2i32 as *const _ as _, 4);
 
     let eh = sc(20);
@@ -605,162 +596,28 @@ pub unsafe fn desk_draw(lp: LPARAM) -> LRESULT {
     }
 }
 
-pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
-    let cd = &*(lp as *const NMLVCUSTOMDRAW);
-    let list = cd.nmcd.hdr.hwndFrom;
-    if ST.with(|c| c.try_borrow().map_or(true, |s| s.thumbs)) { return CDRF_DODEFAULT as isize; }
-    let dc = cd.nmcd.hdc;
-    let mut cr: RECT = std::mem::zeroed();
-    GetClientRect(list, &mut cr);
-    match cd.nmcd.dwDrawStage {
-        CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize,
-        CDDS_POSTPAINT => {
-            let cnt = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) as usize;
-            if cnt == 0 {
-                let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
-                let mut hr: RECT = std::mem::zeroed();
-                if !hdr.is_null() { GetClientRect(hdr, &mut hr); }
-                SetDCBrushColor(dc, listbg());
-                FillRect(dc, &rc(0, hr.bottom, cr.right, cr.bottom), GetStockObject(DC_BRUSH as i32) as HBRUSH);
-                let mut ef = EMPTY_FONT.get();
-                if ef == 0 {
-                    ef = font(40, 400, winrust_common::style::icon_face());
-                    EMPTY_FONT.set(ef);
-                }
-                if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
-                SetBkMode(dc, TRANSPARENT as i32);
-                let mid = cr.bottom / 3;
-                let of = SelectObject(dc, ef as HFONT);
-                text(dc, "\u{E8B7}", rc(0, mid - sc(40), cr.right, mid + sc(10)), mix(listbg(), pal().dim, 0.5), DT_CENTER);
-                SelectObject(dc, FONTS.get().0 as HFONT);
-                let msg = if SEARCHING.with_borrow(|s| s.is_some()) { "Nothing found" } else { "This folder is empty" };
-                text(dc, msg, rc(0, mid + sc(14), cr.right, mid + sc(40)), pal().dim, DT_CENTER);
-                SelectObject(dc, of);
-            } else {
-                let mut lr = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
-                if SendMessageW(list, LVM_GETITEMRECT, cnt - 1, &mut lr as *mut _ as isize) != 0 && lr.bottom < cr.bottom {
-                    SetDCBrushColor(dc, listbg());
-                    FillRect(dc, &rc(0, lr.bottom, cr.right, cr.bottom), GetStockObject(DC_BRUSH as i32) as HBRUSH);
-                }
-            }
-            CDRF_DODEFAULT as isize
-        }
-        CDDS_ITEMPREPAINT => {
-            let i = cd.nmcd.dwItemSpec;
-            let row = ST.with(|c| {
-                let mut st = c.try_borrow_mut().ok()?;
-                let State { dir, rows, .. } = &mut *st;
-                let is_pc = *dir == Path::new(crate::THIS_PC_KEY);
-                let r = rows.get_mut(i)?;
-                if r.icon < 0 && !r.hdr { r.icon = icon_of(&dir.join(&r.name), r.dir); }
-                let cut = !r.hdr && !is_pc && crate::is_cut_row(dir, &r.name);
-                Some((r.name.clone(), r.dir, r.time, r.size, r.icon, r.hdr, is_pc, cut))
-            });
-            let Some((name, is_dir, time, size, icon, hdr, is_this_pc, cut)) = row else { return CDRF_DODEFAULT as isize };
-            let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
-            SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
-            let row_r = rc(0, r.top, cr.right, r.bottom);
-            SetDCBrushColor(dc, listbg());
-            FillRect(dc, &row_r, GetStockObject(DC_BRUSH as i32) as HBRUSH);
-            if hdr {
-                let x0 = r.left;
-                if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
-                SetBkMode(dc, TRANSPARENT as i32);
-                let of = SelectObject(dc, FONTS.get().0 as HFONT);
-                text(dc, &name[1..], rc(x0 + sc(16), r.top + sc(8), cr.right, r.bottom), pal().accent, DT_LEFT);
-                fill(dc, rc(sc(16), r.bottom - 1, cr.right - sc(16), r.bottom), pal().line, 0);
-                SelectObject(dc, of);
-                return CDRF_SKIPDEFAULT as isize;
-            }
-            let sel = SendMessageW(list, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0;
-            let hot = ROWHOT.get() == i as isize;
-            let focus = GetFocus() == list;
-            let pill = rc(sc(8), r.top + sc(2), cr.right - sc(16), r.bottom - sc(2));
-            let bg = match (sel, focus) {
-                (true, true) => mix(listbg(), pal().accent, if hot { 0.24 } else { 0.18 }),
-                (true, false) => mix(listbg(), pal().text, 0.10),
-                _ if hot => mix(listbg(), pal().text, 0.055),
-                _ => listbg(),
-            };
-            if bg != listbg() { fill(dc, pill, bg, sc(8)); }
-            if sel { fill(dc, rc(pill.left, pill.top + sc(7), pill.left + sc(3), pill.bottom - sc(7)), if focus { pal().accent } else { pal().dim }, sc(4)); }
-            let cw = [0, 1, 2, 3].map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32);
-            let x = [r.left, r.left + cw[0], r.left + cw[0] + cw[1], r.left + cw[0] + cw[1] + cw[2]];
-            let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
-            let (mut iw, mut ih) = (sc(16), sc(16));
-            if himl != 0 {
-                ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
-            }
-            if himl != 0 && icon >= 0 {
-                let ix = x[0] + sc(16);
-                let iy = (r.top + r.bottom - ih) / 2;
-                if cut {
-                    ICON_BUF.with_borrow_mut(|b| {
-                        let sdc = b.get(dc, iw, ih);
-                        SetDCBrushColor(sdc, bg);
-                        FillRect(sdc, &rc(0, 0, iw, ih), GetStockObject(DC_BRUSH as i32) as HBRUSH);
-                        ImageList_Draw(himl as _, icon, sdc, 0, 0, ILD_TRANSPARENT);
-                        GdiAlphaBlend(dc, ix, iy, iw, ih, sdc, 0, 0, iw, ih, BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 110, AlphaFormat: 0 });
-                    });
-                } else {
-                    ImageList_Draw(himl as _, icon, dc, ix, iy, ILD_TRANSPARENT);
-                }
-            } else {
-                let mut fg = LIST_ICO_FONT.get();
-                if fg == 0 {
-                    fg = font(15, 400, winrust_common::style::icon_face());
-                    LIST_ICO_FONT.set(fg);
-                }
-                let old_f = SelectObject(dc, fg as HFONT);
-                SetBkMode(dc, TRANSPARENT as i32);
-                let gcol = if is_dir { 0x001E_B7F7 } else { pal().dim };
-                let gcol = if cut { mix(bg, gcol, 0.45) } else { gcol };
-                text(dc, if is_dir { "\u{E8B7}" } else { "\u{E8A5}" }, rc(x[0] + sc(14), r.top, x[0] + sc(14) + iw + sc(4), r.bottom), gcol, DT_CENTER);
-                SelectObject(dc, old_f);
-            }
-            if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
-            let (f_name, f_det) = FONTS.get();
-            SetBkMode(dc, TRANSPARENT as i32);
-            let of = SelectObject(dc, f_name as HFONT);
-            let p = Path::new(&name);
-            let hit_of_search = p.is_absolute() && !is_this_pc;
-            let drive_info = if is_this_pc && name.len() == 3 && name.ends_with(":\\") {
-                Some(drive_label_cap(&name))
-            } else {
-                None
-            };
-            let shown = if let Some((dn, _)) = &drive_info {
-                dn.clone()
-            } else if p.is_absolute() {
-                p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned())
-            } else {
-                name.clone()
-            };
-            text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(8), r.bottom), pal().text, DT_LEFT);
-            SelectObject(dc, f_det as HFONT);
-            let dim = if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
-            if let Some((_, Some((free, total)))) = drive_info {
-                let bar = rc(x[1] + sc(10), (r.top + r.bottom) / 2 - sc(4), (x[2] - sc(12)).max(x[1] + sc(50)), (r.top + r.bottom) / 2 + sc(4));
-                draw_cap_bar(dc, bar, free, total, listbg(), 0.14);
-                text(dc, &format!("{} free of {}", fmt_cap(free), fmt_cap(total)), rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT);
-            } else {
-                text(dc, &friendly_date(time), rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
-                let kind = if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
-                text(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
-                if !is_dir { text(dc, &size_text(size), rc(x[3], r.top, x[3] + cw[3] - sc(18), r.bottom), dim, DT_RIGHT); }
-            }
-            SelectObject(dc, of);
-            CDRF_SKIPDEFAULT as isize
-        }
-        _ => CDRF_DODEFAULT as isize,
+
+
+unsafe fn draw_empty_state(dc: HDC, cr: RECT, hdr_b: i32) {
+    SetDCBrushColor(dc, listbg());
+    FillRect(dc, &rc(0, hdr_b, cr.right, cr.bottom), GetStockObject(DC_BRUSH as i32) as HBRUSH);
+    let mut ef = EMPTY_FONT.get();
+    if ef == 0 {
+        ef = font(40, 400, winrust_common::style::icon_face());
+        EMPTY_FONT.set(ef);
     }
+    if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
+    SetBkMode(dc, TRANSPARENT as i32);
+    let mid = cr.bottom / 3;
+    let of = SelectObject(dc, ef as HFONT);
+    text(dc, "\u{E8B7}", rc(0, mid - sc(40), cr.right, mid + sc(10)), mix(listbg(), pal().dim, 0.5), DT_CENTER);
+    SelectObject(dc, FONTS.get().0 as HFONT);
+    let msg = if SEARCHING.with_borrow(|s| s.is_some()) { "Nothing found" } else { "This folder is empty" };
+    text(dc, msg, rc(0, mid + sc(14), cr.right, mid + sc(40)), pal().dim, DT_CENTER);
+    SelectObject(dc, of);
 }
 
-pub unsafe fn fit_columns(list: HWND) {
-    let mut cr: RECT = std::mem::zeroed();
-    GetClientRect(list, &mut cr);
-    let w = cr.right.max(0);
-    if w <= 0 { return; }
+fn col_widths(w: i32) -> [i32; 4] {
     let (c1, c2, c3) = if w >= sc(560) {
         let c1 = (w * 20 / 100).clamp(sc(120), sc(170));
         let c2 = (w * 17 / 100).clamp(sc(100), sc(150));
@@ -772,28 +629,313 @@ pub unsafe fn fit_columns(list: HWND) {
     let c0 = (w - c1 - c2 - c3).max(sc(80).min(w));
     let sum = c0 + c1 + c2 + c3;
     let c0 = if sum > w { (c0 - (sum - w)).max(0) } else { c0 };
-    SendMessageW(list, WM_SETREDRAW, 0, 0);
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, c0 as isize);
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 1, c1 as isize);
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 2, c2 as isize);
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 3, c3 as isize);
-    if ST.with(|c| c.try_borrow().is_ok_and(|s| !s.thumbs)) {
-        ShowScrollBar(list, 0, 0);
-    }
-    SendMessageW(list, WM_SETREDRAW, 1, 0);
-    InvalidateRect(list, ptr::null(), 0);
-    let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
-    if !hdr.is_null() { InvalidateRect(hdr, ptr::null(), 0); }
+    [c0, c1, c2, c3]
 }
 
-unsafe fn redraw_row(list: HWND, i: isize) {
-    if i < 0 { return; }
-    let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
-    if SendMessageW(list, LVM_GETITEMRECT, i as usize, &mut r as *mut _ as isize) != 0 {
-        let mut cr: RECT = std::mem::zeroed();
-        GetClientRect(list, &mut cr);
-        InvalidateRect(list, &rc(0, r.top, cr.right, r.bottom), 0);
+unsafe fn draw_detail_row(dc: HDC, list: HWND, cr: RECT, i: usize, r: RECT) {
+    let row = ST.with(|c| {
+        let st = c.try_borrow().ok()?;
+        let is_pc = st.dir == Path::new(crate::THIS_PC_KEY);
+        let row = st.rows.get(i)?;
+        let cut = !row.hdr && !is_pc && crate::is_cut_row(&st.dir, &row.name);
+        let dir = (row.icon < 0 && !row.hdr).then(|| st.dir.clone());
+        Some((dir, row.name.clone(), row.dir, row.time, row.size, row.icon, row.hdr, is_pc, cut))
+    });
+    let row_r = rc(0, r.top, cr.right, r.bottom);
+    SetDCBrushColor(dc, listbg());
+    FillRect(dc, &row_r, GetStockObject(DC_BRUSH as i32) as HBRUSH);
+    let Some((dir, name, is_dir, time, size, mut icon, hdr, is_this_pc, cut)) = row else { return };
+    if let Some(dir) = dir {
+        icon = crate::row_icon_fast(&dir, i, &name, is_dir);
+        ST.with(|c| {
+            if let Ok(mut st) = c.try_borrow_mut() {
+                if let Some(rr) = st.rows.get_mut(i) {
+                    if rr.icon < 0 && !rr.hdr && rr.name == name {
+                        rr.icon = icon;
+                    }
+                }
+            }
+        });
     }
+    if hdr {
+        let x0 = r.left;
+        if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
+        SetBkMode(dc, TRANSPARENT as i32);
+        let of = SelectObject(dc, FONTS.get().0 as HFONT);
+        text(dc, &name[1..], rc(x0 + sc(16), r.top + sc(8), cr.right, r.bottom), pal().accent, DT_LEFT);
+        fill(dc, rc(sc(16), r.bottom - 1, cr.right - sc(16), r.bottom), pal().line, 0);
+        SelectObject(dc, of);
+        return;
+    }
+    let sel = DETAILS_SEL.with_borrow(|s| s.contains(&i));
+    let hot = ROWHOT.get() == i as isize;
+    let focus = GetFocus() == list;
+    let pill = rc(sc(8), r.top + sc(2), cr.right - sc(16), r.bottom - sc(2));
+    let bg = match (sel, focus) {
+        (true, true) => mix(listbg(), pal().accent, if hot { 0.24 } else { 0.18 }),
+        (true, false) => mix(listbg(), pal().text, 0.10),
+        _ if hot => mix(listbg(), pal().text, 0.055),
+        _ => listbg(),
+    };
+    if bg != listbg() { fill(dc, pill, bg, sc(8)); }
+    if sel { fill(dc, rc(pill.left, pill.top + sc(7), pill.left + sc(3), pill.bottom - sc(7)), if focus { pal().accent } else { pal().dim }, sc(4)); }
+    let cw = col_widths(cr.right);
+    let x = [r.left, r.left + cw[0], r.left + cw[0] + cw[1], r.left + cw[0] + cw[1] + cw[2]];
+    let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
+    let (mut iw, mut ih) = (sc(16), sc(16));
+    if himl != 0 {
+        ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
+    }
+    if himl != 0 && icon >= 0 {
+        let ix = x[0] + sc(16);
+        let iy = (r.top + r.bottom - ih) / 2;
+        if cut {
+            ICON_BUF.with_borrow_mut(|b| {
+                let sdc = b.get(dc, iw, ih);
+                SetDCBrushColor(sdc, bg);
+                FillRect(sdc, &rc(0, 0, iw, ih), GetStockObject(DC_BRUSH as i32) as HBRUSH);
+                ImageList_Draw(himl as _, icon, sdc, 0, 0, ILD_TRANSPARENT);
+                GdiAlphaBlend(dc, ix, iy, iw, ih, sdc, 0, 0, iw, ih, BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 110, AlphaFormat: 0 });
+            });
+        } else {
+            ImageList_Draw(himl as _, icon, dc, ix, iy, ILD_TRANSPARENT);
+        }
+    } else {
+        let mut fg = LIST_ICO_FONT.get();
+        if fg == 0 {
+            fg = font(15, 400, winrust_common::style::icon_face());
+            LIST_ICO_FONT.set(fg);
+        }
+        let old_f = SelectObject(dc, fg as HFONT);
+        SetBkMode(dc, TRANSPARENT as i32);
+        let gcol = if is_dir { 0x001E_B7F7 } else { pal().dim };
+        let gcol = if cut { mix(bg, gcol, 0.45) } else { gcol };
+        text(dc, if is_dir { "\u{E8B7}" } else { "\u{E8A5}" }, rc(x[0] + sc(14), r.top, x[0] + sc(14) + iw + sc(4), r.bottom), gcol, DT_CENTER);
+        SelectObject(dc, old_f);
+    }
+    if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
+    let (f_name, f_det) = FONTS.get();
+    SetBkMode(dc, TRANSPARENT as i32);
+    let of = SelectObject(dc, f_name as HFONT);
+    let p = Path::new(&name);
+    let hit_of_search = p.is_absolute() && !is_this_pc;
+    let drive_info = if is_this_pc && name.len() == 3 && name.ends_with(":\\") {
+        Some(drive_label_cap(&name))
+    } else {
+        None
+    };
+    let shown = if let Some((dn, _)) = &drive_info {
+        dn.clone()
+    } else if p.is_absolute() {
+        p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned())
+    } else {
+        name.clone()
+    };
+    text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(8), r.bottom), pal().text, DT_LEFT);
+    SelectObject(dc, f_det as HFONT);
+    let dim = if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
+    if let Some((_, Some((free, total)))) = drive_info {
+        let bar = rc(x[1] + sc(10), (r.top + r.bottom) / 2 - sc(4), (x[2] - sc(12)).max(x[1] + sc(50)), (r.top + r.bottom) / 2 + sc(4));
+        draw_cap_bar(dc, bar, free, total, listbg(), 0.14);
+        text(dc, &format!("{} free of {}", fmt_cap(free), fmt_cap(total)), rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT);
+    } else {
+        text(dc, &friendly_date(time), rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
+        let kind = if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
+        text(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
+        if !is_dir { text(dc, &size_text(size), rc(x[3], r.top, x[3] + cw[3] - sc(18), r.bottom), dim, DT_RIGHT); }
+    }
+    SelectObject(dc, of);
+}
+
+pub fn reset_details(reset_scroll: bool) {
+    DETAILS_SEL.with_borrow_mut(|s| s.clear());
+    DETAILS_FOCUS.set(-1);
+    DETAILS_ANCHOR.set(-1);
+    ROWHOT.set(-1);
+    DETAILS_HDR_HOT.set(-1);
+    DETAILS_DRAG.set(None);
+    DETAILS_SBAR.set(None);
+    if reset_scroll {
+        DETAILS_SCROLL.set(0);
+    }
+}
+
+pub fn details_selected_indices() -> Vec<usize> {
+    let mut v: Vec<usize> = DETAILS_SEL.with_borrow(|s| s.iter().copied().collect());
+    v.sort_unstable();
+    v
+}
+
+pub fn details_first_selected() -> Option<usize> {
+    DETAILS_SEL.with_borrow(|s| s.iter().min().copied())
+}
+
+pub unsafe fn details_ensure_visible(list: HWND, idx: usize) {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    let hdr_h = sc(HDR_H);
+    let rh = sc(ROW_H);
+    let vis_h = (cr.bottom - hdr_h).max(1);
+    let y0 = idx as i32 * rh;
+    let y1 = y0 + rh;
+    let mut s = DETAILS_SCROLL.get();
+    if y0 < s {
+        s = y0;
+    } else if y1 > s + vis_h {
+        s = y1 - vis_h;
+    }
+    DETAILS_SCROLL.set(s.clamp(0, details_max_scroll(list)));
+}
+
+pub unsafe fn details_select_only(list: HWND, idx: usize) {
+    DETAILS_SEL.with_borrow_mut(|s| {
+        s.clear();
+        s.insert(idx);
+    });
+    DETAILS_FOCUS.set(idx as isize);
+    DETAILS_ANCHOR.set(idx as isize);
+    details_ensure_visible(list, idx);
+    InvalidateRect(list, ptr::null(), 0);
+}
+
+pub unsafe fn details_select_all(list: HWND) {
+    ST.with_borrow(|st| {
+        DETAILS_SEL.with_borrow_mut(|s| {
+            s.clear();
+            for (i, r) in st.rows.iter().enumerate() {
+                if !r.hdr { s.insert(i); }
+            }
+        });
+    });
+    InvalidateRect(list, ptr::null(), 0);
+}
+
+pub unsafe fn details_set_selected(list: HWND, indices: &[usize], focus: Option<usize>) {
+    DETAILS_SEL.with_borrow_mut(|s| {
+        s.clear();
+        for &i in indices { s.insert(i); }
+    });
+    if let Some(f) = focus.or_else(|| indices.first().copied()) {
+        DETAILS_FOCUS.set(f as isize);
+        DETAILS_ANCHOR.set(f as isize);
+        details_ensure_visible(list, f);
+    }
+    InvalidateRect(list, ptr::null(), 0);
+}
+
+fn details_max_scroll(list: HWND) -> i32 {
+    let mut cr: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(list, &mut cr) };
+    let cnt = ST.with(|c| c.try_borrow().map_or(0, |s| s.rows.len()));
+    let tot_h = cnt as i32 * sc(ROW_H);
+    let vis_h = (cr.bottom - sc(HDR_H)).max(0);
+    (tot_h - vis_h).max(0)
+}
+
+fn details_hit(list: HWND, x: i32, y: i32) -> Option<usize> {
+    let mut cr: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(list, &mut cr) };
+    let hdr_h = sc(HDR_H);
+    if y < hdr_h || x < sc(8) || x >= cr.right - sc(14) { return None; }
+    let idx = ((y - hdr_h + DETAILS_SCROLL.get()) / sc(ROW_H)) as usize;
+    ST.with(|c| {
+        c.try_borrow().ok().and_then(|s| {
+            s.rows.get(idx).filter(|r| !r.hdr).map(|_| idx)
+        })
+    })
+}
+
+fn details_hdr_col(cw: i32, x: i32) -> Option<usize> {
+    let w = col_widths(cw);
+    let mut cur = 0;
+    for (k, &width) in w.iter().enumerate() {
+        if x >= cur && x < cur + width { return Some(k); }
+        cur += width;
+    }
+    None
+}
+
+unsafe fn paint_details(list: HWND) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let wdc = BeginPaint(list, &mut ps);
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    if cr.right <= 0 || cr.bottom <= 0 {
+        EndPaint(list, &ps);
+        return;
+    }
+    let dc = DETAILS_BUF.with_borrow_mut(|b| b.get(wdc, cr.right, cr.bottom));
+    SetDCBrushColor(dc, listbg());
+    FillRect(dc, &cr, GetStockObject(DC_BRUSH as i32) as HBRUSH);
+    SetBkMode(dc, TRANSPARENT as i32);
+
+    let hdr_h = sc(HDR_H);
+    let cw = col_widths(cr.right);
+    let mut hf = HDR_FONTS.get();
+    if hf[0] == 0 {
+        hf = [font(13, 400, ui_face()), font(13, 600, ui_face())];
+        HDR_FONTS.set(hf);
+    }
+    let of = SelectObject(dc, hf[0] as HFONT);
+    let titles = ["Name", "Date modified", "Type", "Size"];
+    let sort_col = SORT_COL.load(Relaxed);
+    let sort_asc = SORT_ASC.load(Relaxed);
+    let hot_hdr = DETAILS_HDR_HOT.get();
+    let mut hx = 0;
+    for (k, &title) in titles.iter().enumerate() {
+        let r = rc(hx, 0, hx + cw[k], hdr_h);
+        if hot_hdr == k as i8 {
+            fill(dc, rc(r.left + sc(2), sc(2), r.right - sc(2), hdr_h - sc(2)), mix(listbg(), pal().text, 0.05), sc(6));
+        }
+        let sorted = sort_col == k;
+        SelectObject(dc, if sorted { hf[1] } else { hf[0] } as HFONT);
+        let arrow = if !sorted { "" } else if sort_asc { "  \u{2191}" } else { "  \u{2193}" };
+        let (align, rpad) = if k == 3 { (DT_RIGHT, sc(18)) } else { (DT_LEFT, sc(12)) };
+        text(dc, &format!("{title}{arrow}"), rc(r.left + sc(10), r.top, r.right - rpad, r.bottom), if sorted { pal().text } else { pal().dim }, align);
+        hx += cw[k];
+    }
+    fill(dc, rc(0, hdr_h - 1, cr.right, hdr_h), pal().line, 0);
+    SelectObject(dc, of);
+
+    let cnt = ST.with(|c| c.try_borrow().map_or(0, |s| s.rows.len()));
+    if cnt == 0 {
+        draw_empty_state(dc, cr, hdr_h);
+    } else {
+        let rh = sc(ROW_H);
+        let tot_h = cnt as i32 * rh;
+        let vis_h = (cr.bottom - hdr_h).max(0);
+        let max_s = (tot_h - vis_h).max(0);
+        let scroll = DETAILS_SCROLL.get().clamp(0, max_s);
+        DETAILS_SCROLL.set(scroll);
+        let first = (scroll / rh).max(0) as usize;
+        for i in first..cnt {
+            let y = hdr_h + i as i32 * rh - scroll;
+            if y >= cr.bottom { break; }
+            draw_detail_row(dc, list, cr, i, rc(0, y, cr.right, y + rh));
+        }
+        if max_s > 0 && vis_h > sc(24) {
+            let th = ((vis_h as f32 * vis_h as f32 / tot_h.max(1) as f32) as i32).clamp(sc(24), vis_h - sc(8));
+            let ty = hdr_h + sc(4) + ((vis_h - th - sc(8)) as f32 * (scroll as f32 / max_s as f32)) as i32;
+            fill(dc, rc(cr.right - sc(5), ty, cr.right - sc(2), ty + th), mix(listbg(), pal().text, 0.28), sc(3));
+        }
+    }
+    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+    EndPaint(list, &ps);
+}
+
+pub unsafe fn refresh_list(list: HWND) {
+    if !list.is_null() {
+        RedrawWindow(list, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+}
+
+pub unsafe fn sync_details_layout(list: HWND, _n: usize, reset_top: bool) {
+    if list.is_null() { return; }
+    let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+    if !hdr.is_null() { ShowWindow(hdr, SW_HIDE); }
+    reset_details(reset_top);
+    DETAILS_SCROLL.set(DETAILS_SCROLL.get().clamp(0, details_max_scroll(list)));
+    InvalidateRect(list, ptr::null(), 0);
 }
 
 fn this_pc_layout(cw: i32, rows: &[Row]) -> (Vec<(RECT, usize, bool)>, i32) {
@@ -1063,104 +1205,243 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         }
     }
     if m == WM_CONTEXTMENU { return 0; }
-    if m == WM_ERASEBKGND && ST.with(|c| c.try_borrow().map_or(false, |s| !s.thumbs)) {
-        let mut cr: RECT = std::mem::zeroed();
-        GetClientRect(h, &mut cr);
-        let dc = wp as HDC;
-        SetDCBrushColor(dc, listbg());
-        FillRect(dc, &cr, GetStockObject(DC_BRUSH as i32) as HBRUSH);
-        return 1;
-    }
-    let (mx, my) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
-    if m == WM_MOUSEMOVE {
-        let i = if is_empty_hit(h, mx, my) {
-            -1
-        } else {
-            let mut ht: LVHITTESTINFO = std::mem::zeroed();
-            ht.pt = POINT { x: mx, y: my };
-            SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize)
-        };
-        if !TRACK_LIST.replace(true) {
-            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
-            TrackMouseEvent(&mut tme);
-        }
-        let old = ROWHOT.replace(i);
-        if old != i {
-            redraw_row(h, old);
-            redraw_row(h, i);
-        }
-    } else if m == WM_MOUSELEAVE {
-        TRACK_LIST.set(false);
-        redraw_row(h, ROWHOT.replace(-1));
-    } else if matches!(m, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP) && !crate::desk() && is_empty_hit(h, mx, my) {
+    if !crate::desk() && !crate::THUMBS.load(Relaxed) {
+        let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+        let hdr_h = sc(HDR_H);
         match m {
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
-                clear_sel(h);
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => { paint_details(h); return 0; }
+            WM_MOUSEMOVE => {
+                if let Some((sy, ss)) = DETAILS_SBAR.get() {
+                    let mut cr: RECT = std::mem::zeroed();
+                    GetClientRect(h, &mut cr);
+                    let max_s = details_max_scroll(h);
+                    let vis_h = (cr.bottom - hdr_h).max(1);
+                    let next = (ss + (y - sy) * (max_s + vis_h) / vis_h).clamp(0, max_s);
+                    if DETAILS_SCROLL.replace(next) != next {
+                        InvalidateRect(h, ptr::null(), 0);
+                    }
+                    return 0;
+                }
+                if let Some((ox, oy)) = DETAILS_DRAG.get() {
+                    if (wp & 1) != 0 && ((x - ox).abs() > sc(5) || (y - oy).abs() > sc(5)) {
+                        DETAILS_DRAG.set(None);
+                        PostMessageW(GetParent(h), WM_UI, 26, 0);
+                        return 0;
+                    }
+                }
+                if !TRACK_LIST.replace(true) {
+                    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+                    TrackMouseEvent(&mut tme);
+                }
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(h, &mut cr);
+                let new_hdr = if y >= 0 && y < hdr_h { details_hdr_col(cr.right, x).map_or(-1, |k| k as i8) } else { -1 };
+                let new_row = if y >= hdr_h { details_hit(h, x, y).map_or(-1, |i| i as isize) } else { -1 };
+                let changed = DETAILS_HDR_HOT.replace(new_hdr) != new_hdr || ROWHOT.replace(new_row) != new_row;
+                if changed {
+                    InvalidateRect(h, ptr::null(), 0);
+                }
+                return 0;
+            }
+            WM_MOUSELEAVE => {
+                TRACK_LIST.set(false);
+                let changed = ROWHOT.replace(-1) != -1 || DETAILS_HDR_HOT.replace(-1) != -1;
+                if changed { InvalidateRect(h, ptr::null(), 0); }
+                return 0;
+            }
+            WM_LBUTTONDOWN => {
                 SetFocus(h);
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(h, &mut cr);
+                let max_s = details_max_scroll(h);
+                if max_s > 0 && x >= cr.right - sc(12) && y >= hdr_h {
+                    SetCapture(h);
+                    DETAILS_SBAR.set(Some((y, DETAILS_SCROLL.get())));
+                    return 0;
+                }
+                if y < hdr_h {
+                    if let Some(k) = details_hdr_col(cr.right, x) {
+                        PostMessageW(GetParent(h), WM_UI, 24, k as isize);
+                    }
+                    return 0;
+                }
+                let ctrl = GetKeyState(0x11) < 0;
+                let shift = GetKeyState(0x10) < 0;
+                match details_hit(h, x, y) {
+                    Some(idx) => {
+                        if ctrl {
+                            DETAILS_SEL.with_borrow_mut(|s| {
+                                if !s.remove(&idx) { s.insert(idx); }
+                            });
+                            DETAILS_FOCUS.set(idx as isize);
+                            DETAILS_ANCHOR.set(idx as isize);
+                        } else if shift && DETAILS_ANCHOR.get() >= 0 {
+                            let a = DETAILS_ANCHOR.get() as usize;
+                            let (lo, hi) = (a.min(idx), a.max(idx));
+                            ST.with_borrow(|st| {
+                                DETAILS_SEL.with_borrow_mut(|s| {
+                                    s.clear();
+                                    for k in lo..=hi {
+                                        if st.rows.get(k).is_some_and(|r| !r.hdr) { s.insert(k); }
+                                    }
+                                });
+                            });
+                            DETAILS_FOCUS.set(idx as isize);
+                        } else {
+                            let already = DETAILS_SEL.with_borrow(|s| s.contains(&idx));
+                            if !already {
+                                DETAILS_SEL.with_borrow_mut(|s| { s.clear(); s.insert(idx); });
+                            } else {
+                                DETAILS_SEL.with_borrow_mut(|s| { s.clear(); s.insert(idx); });
+                            }
+                            DETAILS_FOCUS.set(idx as isize);
+                            DETAILS_ANCHOR.set(idx as isize);
+                        }
+                        DETAILS_DRAG.set(Some((x, y)));
+                    }
+                    None => {
+                        if !ctrl { DETAILS_SEL.with_borrow_mut(|s| s.clear()); }
+                        DETAILS_DRAG.set(None);
+                    }
+                }
                 InvalidateRect(h, ptr::null(), 0);
                 status_dirty(GetParent(h));
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                if DETAILS_SBAR.take().is_some() { ReleaseCapture(); }
+                DETAILS_DRAG.set(None);
+                return 0;
+            }
+            WM_LBUTTONDBLCLK => {
+                if y >= hdr_h {
+                    if let Some(idx) = details_hit(h, x, y) {
+                        PostMessageW(GetParent(h), WM_UI, 25, idx as isize);
+                    }
+                }
+                return 0;
+            }
+            WM_RBUTTONDOWN => {
+                SetFocus(h);
+                if y >= hdr_h {
+                    match details_hit(h, x, y) {
+                        Some(idx) => {
+                            let has = DETAILS_SEL.with_borrow(|s| s.contains(&idx));
+                            if !has {
+                                DETAILS_SEL.with_borrow_mut(|s| { s.clear(); s.insert(idx); });
+                                DETAILS_FOCUS.set(idx as isize);
+                                DETAILS_ANCHOR.set(idx as isize);
+                            }
+                        }
+                        None => { DETAILS_SEL.with_borrow_mut(|s| s.clear()); }
+                    }
+                    InvalidateRect(h, ptr::null(), 0);
+                    status_dirty(GetParent(h));
+                }
+                return 0;
             }
             WM_RBUTTONUP => {
-                PostMessageW(GetParent(h), WM_UI, 23, 0);
+                if y >= hdr_h {
+                    PostMessageW(GetParent(h), WM_UI, 23, 0);
+                }
+                return 0;
             }
-            _ => {}
-        }
-        return 0;
-    } else if m == WM_SETFOCUS || m == WM_KILLFOCUS {
-        InvalidateRect(h, ptr::null(), 0);
-    } else if m == WM_SIZE && !crate::desk() {
-        let r = DefSubclassProc(h, m, wp, lp);
-        fit_columns(h);
-        return r;
-    }
-    if m == WM_NOTIFY {
-        let nm = &*(lp as *const NMCUSTOMDRAW);
-        let hdr = SendMessageW(h, LVM_GETHEADER, 0, 0) as HWND;
-        if nm.hdr.hwndFrom == hdr && nm.hdr.code == NM_CUSTOMDRAW {
-            return match nm.dwDrawStage {
-                CDDS_PREPAINT => {
-                    SetDCBrushColor(nm.hdc, listbg());
-                    FillRect(nm.hdc, &nm.rc, GetStockObject(DC_BRUSH as i32) as HBRUSH);
-                    (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize
+            WM_MOUSEWHEEL => {
+                let delta = ((wp >> 16) as u16) as i16 as i32;
+                let step = (-delta * sc(ROW_H) * 3) / 120;
+                let next = (DETAILS_SCROLL.get() + step).clamp(0, details_max_scroll(h));
+                if DETAILS_SCROLL.replace(next) != next {
+                    InvalidateRect(h, ptr::null(), 0);
                 }
-                CDDS_ITEMPREPAINT => {
-                    let (dc, r, i) = (nm.hdc, nm.rc, nm.dwItemSpec);
-                    SetDCBrushColor(dc, listbg());
-                    FillRect(dc, &r, GetStockObject(DC_BRUSH as i32) as HBRUSH);
-                    let mut buf = [0u16; 128];
-                    let mut it: HDITEMW = std::mem::zeroed();
-                    it.mask = HDI_TEXT;
-                    it.pszText = buf.as_mut_ptr();
-                    it.cchTextMax = 128;
-                    SendMessageW(hdr, HDM_GETITEMW, i, &mut it as *mut _ as isize);
-                    let sorted = SORT_COL.load(Relaxed) == i;
-                    let arrow = if !sorted { "" } else if SORT_ASC.load(Relaxed) { "  \u{2191}" } else { "  \u{2193}" };
-                    let mut hf = HDR_FONTS.get();
-                    if hf[0] == 0 {
-                        hf = [font(13, 400, ui_face()), font(13, 600, ui_face())];
-                        HDR_FONTS.set(hf);
+                return 0;
+            }
+            WM_SIZE => {
+                let next = DETAILS_SCROLL.get().clamp(0, details_max_scroll(h));
+                DETAILS_SCROLL.set(next);
+                InvalidateRect(h, ptr::null(), 0);
+                return 0;
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                InvalidateRect(h, ptr::null(), 0);
+                return 0;
+            }
+            WM_KEYDOWN => {
+                let vk = wp as u32;
+                if matches!(vk, 0x21..=0x28) {
+                    let mut cr: RECT = std::mem::zeroed();
+                    GetClientRect(h, &mut cr);
+                    let page = ((cr.bottom - hdr_h) / sc(ROW_H)).max(1) as isize;
+                    let cnt = ST.with_borrow(|st| st.rows.len());
+                    if cnt == 0 { return 0; }
+                    let cur = DETAILS_FOCUS.get();
+                    let step = match vk {
+                        0x26 | 0x25 => -1,
+                        0x28 | 0x27 => 1,
+                        0x21 => -page,
+                        0x22 => page,
+                        0x24 => -(cnt as isize),
+                        _ => cnt as isize,
+                    };
+                    let mut next = if cur < 0 { 0 } else { (cur + step).clamp(0, cnt as isize - 1) } as usize;
+                    let dir_sign = if step < 0 { -1isize } else { 1 };
+                    ST.with_borrow(|st| {
+                        while st.rows.get(next).is_some_and(|r| r.hdr) {
+                            let cand = next as isize + dir_sign;
+                            if cand < 0 || cand >= cnt as isize { break; }
+                            next = cand as usize;
+                        }
+                    });
+                    let shift = GetKeyState(0x10) < 0;
+                    if shift {
+                        let a = if DETAILS_ANCHOR.get() >= 0 { DETAILS_ANCHOR.get() as usize } else { next };
+                        DETAILS_ANCHOR.set(a as isize);
+                        let (lo, hi) = (a.min(next), a.max(next));
+                        ST.with_borrow(|st| {
+                            DETAILS_SEL.with_borrow_mut(|s| {
+                                s.clear();
+                                for k in lo..=hi {
+                                    if st.rows.get(k).is_some_and(|r| !r.hdr) { s.insert(k); }
+                                }
+                            });
+                        });
+                    } else {
+                        DETAILS_SEL.with_borrow_mut(|s| { s.clear(); s.insert(next); });
+                        DETAILS_ANCHOR.set(next as isize);
                     }
-                    let f = if sorted { hf[1] } else { hf[0] } as HFONT;
-                    let of = SelectObject(dc, f);
-                    SetBkMode(dc, TRANSPARENT as i32);
-                    let (align, rpad) = if i == 3 { (DT_RIGHT, sc(18)) } else { (DT_LEFT, sc(12)) };
-                    text(dc, &format!("{}{arrow}", wstr(buf.as_ptr())), rc(r.left + sc(10), r.top, r.right - rpad, r.bottom), if sorted { pal().text } else { pal().dim }, align);
-                    SelectObject(dc, of);
-                    CDRF_SKIPDEFAULT as isize
+                    DETAILS_FOCUS.set(next as isize);
+                    details_ensure_visible(h, next);
+                    InvalidateRect(h, ptr::null(), 0);
+                    status_dirty(GetParent(h));
+                    return 0;
                 }
-                CDDS_POSTPAINT => {
-                    let mut hcr: RECT = std::mem::zeroed();
-                    GetClientRect(hdr, &mut hcr);
-                    let mut lr: RECT = std::mem::zeroed();
-                    let tail = if SendMessageW(hdr, HDM_GETITEMRECT, 3, &mut lr as *mut _ as isize) != 0 { lr.right } else { 0 };
-                    if tail < hcr.right {
-                        SetDCBrushColor(nm.hdc, listbg());
-                        FillRect(nm.hdc, &rc(tail, 0, hcr.right, hcr.bottom), GetStockObject(DC_BRUSH as i32) as HBRUSH);
+                if vk == 0x0D {
+                    let f = DETAILS_FOCUS.get();
+                    if f >= 0 { PostMessageW(GetParent(h), WM_UI, 25, f); }
+                    return 0;
+                }
+                PostMessageW(GetParent(h), WM_UI, 27, wp as isize);
+                return 0;
+            }
+            WM_CHAR => {
+                if wp >= 0x20 && GetKeyState(0x11) >= 0 {
+                    if let Some(ch) = char::from_u32(wp as u32).and_then(|c| c.to_lowercase().next()) {
+                        let start = (DETAILS_FOCUS.get().max(-1) + 1) as usize;
+                        let hit = ST.with_borrow(|st| {
+                            let len = st.rows.len();
+                            (0..len).map(|k| (start + k) % len).find(|&i| {
+                                !st.rows[i].hdr && st.rows[i].name.chars().next().and_then(|c| c.to_lowercase().next()) == Some(ch)
+                            })
+                        });
+                        if let Some(idx) = hit {
+                            details_select_only(h, idx);
+                            status_dirty(GetParent(h));
+                        }
                     }
-                    CDRF_DODEFAULT as isize
                 }
-                _ => 0,
-            };
+                return 0;
+            }
+            _ => return DefSubclassProc(h, m, wp, lp),
         }
     }
     DefSubclassProc(h, m, wp, lp)
@@ -1247,6 +1528,31 @@ pub fn gdiplus_start() {
     }
 }
 
+thread_local! {
+    static GDIP_BRUSHES: RefCell<HashMap<u32, isize>> = RefCell::new(HashMap::new());
+}
+
+unsafe fn cached_gdip_brush(argb: u32) -> *mut windows_sys::Win32::Graphics::GdiPlus::GpSolidFill {
+    use windows_sys::Win32::Graphics::GdiPlus::{GdipCreateSolidFill, GdipDeleteBrush, GpBrush, GpSolidFill};
+    GDIP_BRUSHES.with_borrow_mut(|m| {
+        if let Some(&b) = m.get(&argb) {
+            return b as *mut GpSolidFill;
+        }
+        if m.len() >= 64 {
+            for &b in m.values() {
+                GdipDeleteBrush(b as *mut GpBrush);
+            }
+            m.clear();
+        }
+        let mut br: *mut GpSolidFill = ptr::null_mut();
+        GdipCreateSolidFill(argb, &mut br);
+        if !br.is_null() {
+            m.insert(argb, br as isize);
+        }
+        br
+    })
+}
+
 pub(crate) unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     fill_alpha(dc, r, c, rad, 255);
 }
@@ -1256,40 +1562,50 @@ pub(crate) unsafe fn fill_alpha(dc: HDC, r: RECT, c: u32, rad: i32, alpha: u8) {
     use windows_sys::Win32::Graphics::GdiPlus::*;
     let (wd, ht) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
     if wd <= 0.0 || ht <= 0.0 { return; }
-    let mut g: *mut GpGraphics = ptr::null_mut();
-    if (rad <= 0 && alpha == 255) || GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+    if rad <= 0 && alpha == 255 {
         SetDCBrushColor(dc, c);
-        let b = GetStockObject(DC_BRUSH as i32) as HBRUSH;
-        if rad <= 0 {
-            FillRect(dc, &r, b);
-        } else {
-            let (ob, op) = (SelectObject(dc, b as HGDIOBJ), SelectObject(dc, GetStockObject(NULL_PEN)));
-            RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, rad, rad);
-            SelectObject(dc, ob);
-            SelectObject(dc, op);
-        }
+        FillRect(dc, &r, GetStockObject(DC_BRUSH as i32) as HBRUSH);
         return;
     }
-    let argb = ((alpha as u32) << 24) | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255);
-    let mut br: *mut GpSolidFill = ptr::null_mut();
-    GdipCreateSolidFill(argb, &mut br);
-    if rad <= 0 {
-        GdipFillRectangleI(g, br as *mut GpBrush, r.left, r.top, r.right - r.left, r.bottom - r.top);
-    } else {
-        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-        GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-        let (x, y, d) = (r.left as f32, r.top as f32, (rad as f32).min(wd).min(ht));
-        let mut path: *mut GpPath = ptr::null_mut();
-        GdipCreatePath(FillModeAlternate, &mut path);
-        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
-        GdipAddPathArc(path, x + wd - d, y, d, d, 270.0, 90.0);
-        GdipAddPathArc(path, x + wd - d, y + ht - d, d, d, 0.0, 90.0);
-        GdipAddPathArc(path, x, y + ht - d, d, d, 90.0, 90.0);
-        GdipClosePathFigure(path);
-        GdipFillPath(g, br as *mut GpBrush, path);
-        GdipDeletePath(path);
+    let mut g: *mut GpGraphics = ptr::null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        SetDCBrushColor(dc, c);
+        let b = GetStockObject(DC_BRUSH as i32) as HBRUSH;
+        let (ob, op) = (SelectObject(dc, b as HGDIOBJ), SelectObject(dc, GetStockObject(NULL_PEN)));
+        RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, rad, rad);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        return;
     }
-    GdipDeleteBrush(br as *mut GpBrush);
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    let argb = ((alpha as u32) << 24) | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255);
+    let br = cached_gdip_brush(argb);
+    if !br.is_null() {
+        if rad <= 0 {
+            GdipFillRectangleI(g, br as *mut GpBrush, r.left, r.top, r.right - r.left, r.bottom - r.top);
+        } else {
+            thread_local! {
+                static GDIP_PATH: Cell<isize> = const { Cell::new(0) };
+            }
+            let (x, y, d) = (r.left as f32, r.top as f32, (rad as f32).min(wd).min(ht));
+            let mut path = GDIP_PATH.get() as *mut GpPath;
+            if path.is_null() {
+                GdipCreatePath(FillModeAlternate, &mut path);
+                GDIP_PATH.set(path as isize);
+            } else {
+                GdipResetPath(path);
+            }
+            if !path.is_null() {
+                GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+                GdipAddPathArc(path, x + wd - d, y, d, d, 270.0, 90.0);
+                GdipAddPathArc(path, x + wd - d, y + ht - d, d, d, 0.0, 90.0);
+                GdipAddPathArc(path, x, y + ht - d, d, d, 90.0, 90.0);
+                GdipClosePathFigure(path);
+                GdipFillPath(g, br as *mut GpBrush, path);
+            }
+        }
+    }
     GdipDeleteGraphics(g);
 }
 
@@ -1431,50 +1747,60 @@ unsafe fn paint_chrome(hwnd: HWND) {
     SelectObject(dc, f_glyph);
     let searching = SEARCHING.with_borrow(|s| s.clone());
     text(dc, if searching.is_some() { "\u{E721}" } else { "\u{E838}" }, rc(l.pill.left + sc(10), l.pill.top, l.pill.left + sc(38), l.pill.bottom), mix(pal().dim, pal().accent, f), DT_CENTER);
-    let mut crumbs = vec![];
-    if !focused {
-        let (x0, x1) = (l.pill.left + sc(40), l.pill.right - sc(12));
-        let (t, b) = (l.pill.top + sc(5), l.pill.bottom - sc(5));
-        if let Some(q) = &searching {
-            SelectObject(dc, f_txt);
-            text(dc, &format!("Results for \u{201C}{q}\u{201D}"), rc(x0 + sc(6), l.pill.top, x1, l.pill.bottom), pal().accent, DT_LEFT);
-        } else {
-            let parts = crumbs_of(&dir);
-            let width = |s: &str| {
-                let mut r = rc(0, 0, 0, 0);
-                WBUF.with_borrow_mut(|b| {
-                    b.clear();
-                    b.extend(s.encode_utf16());
-                    DrawTextW(dc, b.as_ptr(), b.len() as i32, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-                });
-                r.right + sc(16)
-            };
-            let chev = sc(18);
-            SelectObject(dc, f_txt);
-            let ws: Vec<i32> = parts.iter().map(|p| width(&p.0)).collect();
-            let mut first = 0;
-            while first + 1 < parts.len() && ws[first..].iter().sum::<i32>() + chev * (parts.len() - first) as i32 + width("\u{2026}") > x1 - x0 { first += 1; }
-            let mut shown: Vec<(String, PathBuf, i32)> = vec![];
-            if first > 0 { shown.push(("\u{2026}".into(), parts[first - 1].1.clone(), width("\u{2026}"))); }
-            shown.extend(parts[first..].iter().zip(&ws[first..]).map(|(p, &wd)| (p.0.clone(), p.1.clone(), wd)));
-            let mut x = x0;
-            let last = shown.len().saturating_sub(1);
-            for (i, (label, path, wd)) in shown.into_iter().enumerate() {
-                let r = rc(x, t, (x + wd).min(x1), b);
-                glow(dc, CRUMB + i as i32, r, pill(), pal().hover, sc(8), hot == CRUMB + i as i32);
+    CRUMBS.with_borrow_mut(|crumbs| {
+        crumbs.clear();
+        if !focused {
+            let (x0, x1) = (l.pill.left + sc(40), l.pill.right - sc(12));
+            let (t, b) = (l.pill.top + sc(5), l.pill.bottom - sc(5));
+            if let Some(q) = &searching {
                 SelectObject(dc, f_txt);
-                text(dc, &label, r, if i == last { pal().text } else { mix(pal().dim, pal().text, if hot == CRUMB + i as i32 { 1.0 } else { 0.35 }) }, DT_CENTER);
-                crumbs.push((r, path));
-                x = r.right;
-                if i < last {
-                    SelectObject(dc, f_small);
-                    text(dc, "\u{E76C}", rc(x, t, x + chev, b), mix(pal().dim, pill(), 0.3), DT_CENTER);
-                    x += chev;
+                text(dc, &format!("Results for \u{201C}{q}\u{201D}"), rc(x0 + sc(6), l.pill.top, x1, l.pill.bottom), pal().accent, DT_LEFT);
+            } else {
+                thread_local! {
+                    static CRUMB_CACHE: RefCell<(PathBuf, Vec<(String, PathBuf)>)> = const { RefCell::new((PathBuf::new(), Vec::new())) };
                 }
+                CRUMB_CACHE.with_borrow_mut(|cache| {
+                    if cache.0 != dir {
+                        cache.0 = dir.clone();
+                        cache.1 = crumbs_of(&dir);
+                    }
+                    let parts = &cache.1;
+                    let width = |s: &str| {
+                        let mut r = rc(0, 0, 0, 0);
+                        WBUF.with_borrow_mut(|b| {
+                            b.clear();
+                            b.extend(s.encode_utf16());
+                            DrawTextW(dc, b.as_ptr(), b.len() as i32, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                        });
+                        r.right + sc(16)
+                    };
+                    let chev = sc(18);
+                    SelectObject(dc, f_txt);
+                    let ws: Vec<i32> = parts.iter().map(|p| width(&p.0)).collect();
+                    let mut first = 0;
+                    while first + 1 < parts.len() && ws[first..].iter().sum::<i32>() + chev * (parts.len() - first) as i32 + width("\u{2026}") > x1 - x0 { first += 1; }
+                    let mut shown: Vec<(&str, &PathBuf, i32)> = Vec::with_capacity(parts.len() - first + 1);
+                    if first > 0 { shown.push(("\u{2026}", &parts[first - 1].1, width("\u{2026}"))); }
+                    shown.extend(parts[first..].iter().zip(&ws[first..]).map(|(p, &wd)| (p.0.as_str(), &p.1, wd)));
+                    let mut x = x0;
+                    let last = shown.len().saturating_sub(1);
+                    for (i, (label, path, wd)) in shown.into_iter().enumerate() {
+                        let r = rc(x, t, (x + wd).min(x1), b);
+                        glow(dc, CRUMB + i as i32, r, pill(), pal().hover, sc(8), hot == CRUMB + i as i32);
+                        SelectObject(dc, f_txt);
+                        text(dc, label, r, if i == last { pal().text } else { mix(pal().dim, pal().text, if hot == CRUMB + i as i32 { 1.0 } else { 0.35 }) }, DT_CENTER);
+                        crumbs.push((r, path.clone()));
+                        x = r.right;
+                        if i < last {
+                            SelectObject(dc, f_small);
+                            text(dc, "\u{E76C}", rc(x, t, x + chev, b), mix(pal().dim, pill(), 0.3), DT_CENTER);
+                            x += chev;
+                        }
+                    }
+                });
             }
         }
-    }
-    CRUMBS.set(crumbs);
+    });
 
     fill(dc, rc(0, cr.bottom - 1, cr.right, cr.bottom), pal().line, 0);
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
@@ -1485,14 +1811,21 @@ unsafe fn paint_chrome(hwnd: HWND) {
 
 pub unsafe fn paint_status(h: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
-    let dc = BeginPaint(h, &mut ps);
+    let wdc = BeginPaint(h, &mut ps);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
-    let strip = rc(0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
+    let sh = sc(STATUS_H).max(1);
+    let strip_y = (cr.bottom - sh).max(0);
+    let cw = cr.right.max(1);
+    thread_local! {
+        static STATUS_BUF: RefCell<BackBuf> = const { RefCell::new(BackBuf::new()) };
+    }
+    let dc = STATUS_BUF.with_borrow_mut(|b| b.get(wdc, cw, sh));
+    let local_rc = rc(0, 0, cw, sh);
     SetDCBrushColor(dc, pal().bg);
-    FillRect(dc, &strip, GetStockObject(DC_BRUSH as i32) as HBRUSH);
-    winrust_common::style::backdrop(dc, strip, sc(100) as f32 / 100.0);
-    fill(dc, rc(0, strip.top, cr.right, strip.top + 1), pal().line, 0);
+    FillRect(dc, &local_rc, GetStockObject(DC_BRUSH as i32) as HBRUSH);
+    winrust_common::style::backdrop(dc, local_rc, sc(100) as f32 / 100.0);
+    fill(dc, rc(0, 0, cw, 1), pal().line, 0);
     let snap = ST.with(|c| {
         c.try_borrow().ok().map(|s| {
             let (mut n, mut bytes) = (0usize, 0u64);
@@ -1501,6 +1834,15 @@ pub unsafe fn paint_status(h: HWND) {
                     n = 1;
                     if !r.dir { bytes += r.size; }
                 }
+            } else if !crate::desk() && !s.thumbs {
+                DETAILS_SEL.with_borrow(|sel| {
+                    for &i in sel {
+                        if let Some(r) = s.rows.get(i).filter(|r| !r.hdr) {
+                            n += 1;
+                            if !r.dir { bytes += r.size; }
+                        }
+                    }
+                });
             } else {
                 let mut i = -1isize;
                 loop {
@@ -1541,10 +1883,11 @@ pub unsafe fn paint_status(h: HWND) {
         }
         let of = SelectObject(dc, sf as HFONT);
         SetBkMode(dc, TRANSPARENT as i32);
-        text(dc, &left, rc(strip.left + sc(14), strip.top, strip.right / 2, strip.bottom), pal().dim, DT_LEFT);
-        text(dc, &right, rc(strip.right / 2, strip.top, strip.right - sc(14), strip.bottom), pal().dim, DT_RIGHT);
+        text(dc, &left, rc(sc(14), 0, cw / 2, sh), pal().dim, DT_LEFT);
+        text(dc, &right, rc(cw / 2, 0, cw - sc(14), sh), pal().dim, DT_RIGHT);
         SelectObject(dc, of);
     }
+    BitBlt(wdc, 0, strip_y, cw, sh, dc, 0, 0, SRCCOPY);
     EndPaint(h, &ps);
 }
 
@@ -2031,6 +2374,7 @@ pub unsafe fn popup_menu_at(owner: HWND, items: &[MenuItem], pos: Option<(i32, i
         if !is_sub { MENU_OPENING.set(false); }
         return None;
     }
+    winrust_common::disable_dwm_transitions(hw);
     if is_sub {
         let op = GetWindowLongPtrW(owner, GWLP_USERDATA) as *mut MenuState<'_>;
         if !op.is_null() { (*op).sub_hwnd = hw; }

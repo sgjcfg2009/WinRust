@@ -331,11 +331,18 @@ pub(crate) unsafe fn relook(moved: bool) {
 }
 
 pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
+    thread_local! {
+        static LAST_BAR_ULW: Cell<Option<bool>> = const { Cell::new(None) };
+    }
     let op = i18n::style::bar_opacity();
-    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
-    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
-    if op >= 100 {
+    let want_ulw = op < 100 || dock();
+    if LAST_BAR_ULW.get() == Some(!want_ulw) {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
+    }
+    LAST_BAR_ULW.set(Some(want_ulw));
+    if !want_ulw {
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
     }
 }

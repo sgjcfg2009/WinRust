@@ -215,14 +215,23 @@ pub(crate) fn register_logon_task(name: &str, exe: &Path, args: &str, elevated: 
 }
 
 pub(crate) fn register_manual_task(name: &str, exe: &Path, elevated: bool) -> Result<(), String> {
+    register_manual_task_impl(name, exe, "", elevated, "Parallel")
+}
+
+pub(crate) fn register_ondemand_task(name: &str, exe: &Path, args: &str, elevated: bool) -> Result<(), String> {
+    register_manual_task_impl(name, exe, args, elevated, "IgnoreNew")
+}
+
+fn register_manual_task_impl(name: &str, exe: &Path, args: &str, elevated: bool, policy: &str) -> Result<(), String> {
     let sid = target_sid().ok_or_else(|| "could not determine user SID for task".to_string())?;
     let level = if elevated { "HighestAvailable" } else { "LeastPrivilege" };
+    let arg_xml = if args.is_empty() { String::new() } else { format!("<Arguments>{}</Arguments>", xml_esc(args)) };
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Principals><Principal id="Author"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>{level}</RunLevel></Principal></Principals>
-  <Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority><Enabled>true</Enabled></Settings>
-  <Actions Context="Author"><Exec><Command>{}</Command></Exec></Actions>
+  <Settings><MultipleInstancesPolicy>{policy}</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority><Enabled>true</Enabled></Settings>
+  <Actions Context="Author"><Exec><Command>{}</Command>{arg_xml}</Exec></Actions>
 </Task>"#,
         xml_esc(&exe.to_string_lossy())
     );

@@ -80,8 +80,10 @@ unsafe fn run() {
         wc.lpszClassName = cls.as_ptr();
         RegisterClassW(&wc);
     });
-    let hw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, cls.as_ptr(), null(), WS_POPUP | WS_VISIBLE, vx, vy, w, h, null_mut(), null_mut(), hi, null());
+    let hw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, cls.as_ptr(), null(), WS_POPUP, vx, vy, w, h, null_mut(), null_mut(), hi, null());
     if !hw.is_null() {
+        winrust_common::disable_dwm_transitions(hw);
+        ShowWindow(hw, SW_SHOW);
         super::force_fg(hw);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
