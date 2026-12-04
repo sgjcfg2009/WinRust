@@ -142,7 +142,6 @@ pub struct DiskInfo {
     pub kind: String,
     pub bus: String,
     pub capacity: u64,
-    pub formatted: u64,
 }
 
 fn open_device(path: &str) -> Option<winapi::um::winnt::HANDLE> {
@@ -223,13 +222,6 @@ pub fn disk_info_for(number: u32) -> DiskInfo {
             d.capacity = i64::from_le_bytes([geo[24], geo[25], geo[26], geo[27], geo[28], geo[29], geo[30], geo[31]]).max(0) as u64;
         }
         unsafe { CloseHandle(h) };
-    }
-    unsafe {
-        let mut total: winapi::shared::ntdef::ULARGE_INTEGER = std::mem::zeroed();
-        let sys_root = format!("{}\\", std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()));
-        if GetDiskFreeSpaceExW(wide(&sys_root).as_ptr(), null_mut(), &mut total, null_mut()) != 0 {
-            d.formatted = *total.QuadPart();
-        }
     }
     d
 }
@@ -392,7 +384,7 @@ mod tests {
         assert!(m.installed_mb() >= 1024, "память из SMBIOS: {m:?}");
         assert!(m.slots >= m.dimms.len() as u32);
         let d = disk_info();
-        assert!(d.capacity > 10_000_000_000 && d.formatted > 10_000_000_000, "{d:?}");
+        assert!(d.capacity > 10_000_000_000 && volumes_total("C:") > 10_000_000_000, "{d:?}");
         assert!(!d.model.is_empty(), "{d:?}");
         assert!(d.kind == "SSD" || d.kind == "HDD", "{d:?}");
         eprintln!("RAM: {:?}\nDISK: {:?}", m, d);

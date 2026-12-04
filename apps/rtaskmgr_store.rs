@@ -97,18 +97,6 @@ pub fn save(s: &Settings) {
     let _ = fs::write(dir().join("settings.ini"), render(s));
 }
 
-fn hist_path() -> PathBuf {
-    dir().join("history.csv")
-}
-
-pub fn trim_history(max: usize) {
-    let Ok(t) = fs::read_to_string(hist_path()) else { return };
-    let lines: Vec<&str> = t.lines().collect();
-    if lines.len() > max {
-        let _ = fs::write(hist_path(), lines[lines.len() - max..].join("\n") + "\n");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

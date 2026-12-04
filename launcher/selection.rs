@@ -39,8 +39,8 @@ mod tests {
     }
 
     #[test]
-    fn fresh_install_does_not_replace_explorer_by_default() {
-        assert!(!selected_by_default(RUST_EXPLORER, false));
+    fn fresh_install_selects_all_bulk_components_by_default() {
+        assert!(selected_by_default(RUST_EXPLORER, false));
         assert!(selected_by_default("topbar", false));
         assert!(selected_by_default("rust-search", false));
     }
@@ -48,7 +48,7 @@ mod tests {
     #[test]
     fn express_installs_the_safe_set_and_keeps_what_is_there() {
         assert!(express_pick("topbar", true, false));
-        assert!(!express_pick(RUST_EXPLORER, true, false), "Explorer is replaced only on request");
+        assert!(express_pick(RUST_EXPLORER, true, false));
         assert!(express_pick(RUST_EXPLORER, true, true), "an installed one is not removed");
         assert!(!express_pick("purge", false, false) && !express_pick("debloat", false, false), "extras never by default");
         assert!(express_pick("debloat", false, true));

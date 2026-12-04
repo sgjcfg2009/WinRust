@@ -116,17 +116,17 @@ pub fn fmt_cpu(v: f32) -> String {
     if v < 0.05 { "0%".into() } else { format!("{v:.1}%") }
 }
 
-pub fn fmt_mem_ru(b: u64) -> String {
+pub fn fmt_mem(b: u64) -> String {
     let mb = b as f64 / 1_048_576.0;
     if mb >= 1000.0 { format!("{} MB", group_thousands(mb as u64)) } else if mb >= 100.0 { format!("{mb:.0} MB") } else { format!("{mb:.1} MB") }
 }
 
-pub fn fmt_disk_ru(bps: f64) -> String {
+pub fn fmt_disk(bps: f64) -> String {
     let mb = bps / 1_048_576.0;
     if mb < 0.05 { "0 MB/s".into() } else { format!("{mb:.1} MB/s") }
 }
 
-pub fn fmt_net_ru(bps: f64, known: bool) -> String {
+pub fn fmt_net(bps: f64, known: bool) -> String {
     if !known {
         return "—".into();
     }
@@ -143,8 +143,7 @@ fn friendly(d: &Data, p: &Proc) -> String {
 }
 
 fn svc_display(d: &Data, pid: u32) -> Option<String> {
-    let name = d.svc_pids.get(&pid)?.first()?.clone();
-    Some(d.svcs.iter().find(|s| s.name == name).map_or(name, |s| s.display.clone()))
+    d.svc_pids.get(&pid)?.first().cloned()
 }
 
 fn child_name(d: &Data, p: &Proc) -> String {
@@ -164,7 +163,7 @@ fn proc_row(d: &Data, key: String, depth: u8, name: String, members: &[&Proc], e
     let disk: f64 = members.iter().map(|p| p.disk).sum();
     let net: f64 = members.iter().map(|p| p.net).sum();
     let gpu: f32 = members.iter().map(|p| p.gpu).fold(0.0, f32::max);
-    let etw = d.etw.is_some();
+    let etw = d.etw_active;
     let gpu_s = if gpu >= 0.05 { format!("{gpu:.0}%") } else { "0%".into() };
     let mut cells = vec![name];
     let mut heat = vec![None];
@@ -181,7 +180,7 @@ fn proc_row(d: &Data, key: String, depth: u8, name: String, members: &[&Proc], e
         heat.push(None);
         sortv.push(f64::NAN);
     }
-    cells.extend([fmt_cpu(cpu), fmt_mem_ru(mem), fmt_disk_ru(disk), fmt_net_ru(net, etw), gpu_s]);
+    cells.extend([fmt_cpu(cpu), fmt_mem(mem), fmt_disk(disk), fmt_net(net, etw), gpu_s]);
     heat.extend([Some((cpu as f64, 40.0)), Some((mem as f64, 1.5e9)), Some((disk, 5e6)), Some((net, 5e6)), Some((gpu as f64, 40.0))]);
     sortv.extend([cpu as f64, mem as f64, disk, net, gpu as f64]);
     Row {
@@ -264,8 +263,8 @@ pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
                     key: "__sec_apps__".into(),
                     is_section: true,
                     cells: vec![format!("Apps ({})", apps.len())],
-                    heat: vec![None; 7],
-                    sortv: vec![f64::NAN; 7],
+                    heat: vec![None; 6],
+                    sortv: vec![f64::NAN; 6],
                     ..Default::default()
                 });
                 res.extend(apps.into_iter().flat_map(|(h, k)| std::iter::once(h).chain(k)));
@@ -275,8 +274,8 @@ pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
                     key: "__sec_bg__".into(),
                     is_section: true,
                     cells: vec![format!("Background processes ({})", bg.len())],
-                    heat: vec![None; 7],
-                    sortv: vec![f64::NAN; 7],
+                    heat: vec![None; 6],
+                    sortv: vec![f64::NAN; 6],
                     ..Default::default()
                 });
                 res.extend(bg.into_iter().flat_map(|(h, k)| std::iter::once(h).chain(k)));
@@ -313,7 +312,7 @@ pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
             .map(|p| Row {
                 key: p.pid.to_string(),
                 icon_path: p.exe.clone(),
-                cells: vec![p.name.clone(), p.pid.to_string(), (if d.suspended.contains(&p.pid) { "Suspended" } else { "Running" }).into(), fmt_cpu(p.cpu), fmt_mem_ru(p.mem)],
+                cells: vec![p.name.clone(), p.pid.to_string(), (if d.suspended.contains(&p.pid) { "Suspended" } else { "Running" }).into(), fmt_cpu(p.cpu), fmt_mem(p.mem)],
                 sortv: vec![f64::NAN, p.pid as f64, f64::NAN, p.cpu as f64, p.mem as f64],
                 pids: vec![p.pid],
                 heat: vec![None; 5],
@@ -323,24 +322,26 @@ pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
         Page::Startup => d
             .startup
             .iter()
-            .filter(|s| q.is_empty() || contains_ci(&s.name, &q) || contains_ci(&s.command, &q))
-            .map(|s| {
+            .filter_map(|s| {
                 let exe = exe_from_command(&s.command);
                 let company = exe.as_deref().and_then(|e| d.res.get(e)).map(|r| r.company).unwrap_or_default();
+                if !q.is_empty() && !contains_ci(&s.name, &q) && !contains_ci(&s.command, &q) && !contains_ci(&company, &q) {
+                    return None;
+                }
                 let impact = if d.is_admin { crate::startup::boot_impact(s, crate::startup::boot_log()) } else { None };
                 let impact_txt = match impact {
                     Some(ms) => format!("+{:.1} s", ms as f64 / 1000.0),
                     None if d.is_admin => "—".into(),
                     None => "administrator needed".into(),
                 };
-                Row {
+                Some(Row {
                     key: s.key(),
                     icon_path: exe,
                     cells: vec![s.name.clone(), company, (if s.enabled { "Enabled" } else { "Disabled" }).into(), impact_txt, s.command.clone()],
                     sortv: vec![f64::NAN, f64::NAN, f64::NAN, impact.unwrap_or(0) as f64, f64::NAN],
                     heat: vec![None; 5],
                     ..Default::default()
-                }
+                })
             })
             .collect(),
         _ => vec![],
@@ -376,6 +377,24 @@ fn sort_pairs(v: &mut [(Row, Vec<Row>)], sort: (usize, bool)) {
     }
 }
 
+fn expand_env(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ExpandEnvironmentStringsW(src: *const u16, dst: *mut u16, size: u32) -> u32;
+    }
+    let w = wide(s);
+    let mut buf = [0u16; 1024];
+    let n = unsafe { ExpandEnvironmentStringsW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if n > 0 && (n as usize) <= buf.len() {
+        String::from_utf16_lossy(&buf[..n as usize - 1])
+    } else {
+        s.to_string()
+    }
+}
+
 pub fn exe_from_command(cmd: &str) -> Option<String> {
     let c = cmd.trim();
     let path = if let Some(rest) = c.strip_prefix('"') {
@@ -385,7 +404,7 @@ pub fn exe_from_command(cmd: &str) -> Option<String> {
         let end = l.find(".exe").map(|i| i + 4).unwrap_or(c.len());
         c[..end].to_string()
     };
-    let path = path.replace("%windir%", &std::env::var("WINDIR").unwrap_or_default());
+    let path = expand_env(&path);
     (!path.is_empty() && path.contains('\\')).then_some(path)
 }
 
@@ -401,13 +420,13 @@ mod tests {
     }
 
     #[test]
-    fn number_formats_use_comma() {
-        assert_eq!(fmt_cpu(2.04), "2,0%");
+    fn number_formats() {
+        assert_eq!(fmt_cpu(2.04), "2.0%");
         assert_eq!(fmt_cpu(0.01), "0%");
-        assert_eq!(fmt_mem_ru(3_746_000_000), "3 572 МБ");
-        assert_eq!(fmt_mem_ru(73 * 1_048_576 + 100_000), "73,1 МБ");
-        assert_eq!(fmt_disk_ru(0.0), "0 МБ/с");
-        assert_eq!(fmt_net_ru(1.0, false), "—");
+        assert_eq!(fmt_mem(3_746_000_000), "3,572 MB");
+        assert_eq!(fmt_mem(73 * 1_048_576 + 100_000), "73.1 MB");
+        assert_eq!(fmt_disk(0.0), "0 MB/s");
+        assert_eq!(fmt_net(1.0, false), "—");
     }
 
     #[test]
@@ -422,7 +441,7 @@ mod tests {
         let mut d = Data::new(crate::store::Settings::default());
         d.refresh();
         let me = d.procs.iter().find(|p| p.pid == std::process::id()).expect("свой процесс").user.clone();
-        assert!(!me.is_empty() && me != "СИСТЕМА", "свой токен должен читаться: {me}");
+        assert!(!me.is_empty() && me != "SYSTEM", "own token must be readable: {me}");
         let mut exp = HashSet::new();
         let rows = build_rows(&d, &BuildCtx { page: Page::Users, search: "", expanded: &exp, sort: default_sort(Page::Users) });
         assert!(rows.iter().all(|r| r.depth == 0 && r.expandable));

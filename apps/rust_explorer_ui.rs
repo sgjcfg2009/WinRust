@@ -929,12 +929,11 @@ unsafe fn draw_detail_row(dc: HDC, list: HWND, cr: RECT, i: usize, r: RECT) {
     let hot = ROWHOT.get() == i as isize;
     let focus = GetFocus() == list;
     let pill = rc(sc(14), r.top + sc(2), cr.right - sc(20), r.bottom - sc(2));
-    if sel || hot || (i & 1 == 1) {
+    if sel || hot {
         let (bg, a) = match (sel, focus) {
             (true, true) => (mix(listbg(), pal().accent, if hot { 0.28 } else { 0.20 }), if glass == 0 { 255 } else { 185 }),
             (true, false) => (mix(listbg(), pal().text, 0.12), if glass == 0 { 255 } else { 155 }),
-            _ if hot => (mix(listbg(), pal().text, 0.08), if glass == 0 { 255 } else { 135 }),
-            _ => (mix(listbg(), pal().text, 0.025), if glass == 0 { 255 } else { 52 }),
+            _ => (mix(listbg(), pal().text, 0.08), if glass == 0 { 255 } else { 135 }),
         };
         fill_alpha(dc, pill, bg, sc(10), a);
     }
@@ -1589,7 +1588,9 @@ unsafe fn paint_this_pc(list: HWND) {
             let row = &st.rows[idx];
             if is_hdr {
                 let hp = rc(r.left, r.top + sc(2), r.right, r.bottom - sc(2));
-                fill_alpha(dc, hp, mix(listbg(), pal().text, if hot == idx as isize { 0.10 } else { 0.05 }), sc(9), if glass == 0 { 255 } else { 125 });
+                if hot == idx as isize {
+                    fill_alpha(dc, hp, mix(listbg(), pal().text, 0.10), sc(9), if glass == 0 { 255 } else { 125 });
+                }
                 let collapsed = PC_COLLAPSED.with_borrow(|c| c.contains(&pc_sec_key(&row.name)));
                 SelectObject(dc, f_ico);
                 text(dc, if collapsed { "\u{E76C}" } else { "\u{E70D}" }, rc(hp.left + sc(8), hp.top, hp.left + sc(26), hp.bottom), pal().accent, DT_CENTER);
@@ -1599,15 +1600,15 @@ unsafe fn paint_this_pc(list: HWND) {
             }
             let is_hot = hot == idx as isize;
             let is_sel = sel == idx as isize;
-            let card_col = if is_sel {
-                mix(listbg(), pal().accent, if is_hot { 0.28 } else { 0.20 })
-            } else if is_hot {
-                mix(listbg(), pal().text, 0.10)
-            } else {
-                mix(listbg(), pal().text, 0.045)
-            };
-            let card_a = if glass == 0 { 255 } else if is_sel { 195 } else if is_hot { 150 } else { 112 };
-            fill_alpha(dc, r, card_col, sc(14), card_a);
+            if is_sel || is_hot {
+                let card_col = if is_sel {
+                    mix(listbg(), pal().accent, if is_hot { 0.28 } else { 0.20 })
+                } else {
+                    mix(listbg(), pal().text, 0.10)
+                };
+                let card_a = if glass == 0 { 255 } else if is_sel { 195 } else { 150 };
+                fill_alpha(dc, r, card_col, sc(14), card_a);
+            }
             let (title, cap, ico_idx) = PC_INFO.with_borrow_mut(|m| {
                 m.entry(row.name.clone()).or_insert_with(|| {
                     let mut fi: SHFILEINFOW = std::mem::zeroed();

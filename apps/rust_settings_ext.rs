@@ -321,9 +321,6 @@ pub fn night_helper() {
         return;
     }
     unsafe extern "system" fn night_wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        if m == WM_DISPLAYCHANGE || (m == WM_POWERBROADCAST && (wp == 7 || wp == 18)) {
-            unsafe { PostThreadMessageW(0, WM_APP, 0, 0) };
-        }
         unsafe { DefWindowProcW(h, m, wp, lp) }
     }
     let cls = wide("WinRustNightHelperWnd");

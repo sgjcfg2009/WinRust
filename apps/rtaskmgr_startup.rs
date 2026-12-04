@@ -420,7 +420,9 @@ pub fn self_autostart() -> bool {
 }
 
 pub fn set_self_autostart(on: bool, exe: &str) -> bool {
-    let Some(k) = open(HKEY_CURRENT_USER, RUN, KEY_SET_VALUE) else { return false };
+    let Some(k) = (if on { create(HKEY_CURRENT_USER, RUN) } else { open(HKEY_CURRENT_USER, RUN, KEY_SET_VALUE) }) else {
+        return !on;
+    };
     let rc = if on {
         let v: Vec<u16> = format!("\"{exe}\" --tray").encode_utf16().chain(Some(0)).collect();
         unsafe { RegSetValueExW(k, w(SELF_NAME).as_ptr(), 0, REG_SZ, v.as_ptr() as *const u8, (v.len() * 2) as u32) }

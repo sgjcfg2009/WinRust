@@ -2,12 +2,12 @@ use std::{collections::HashMap, ptr::null_mut};
 use winapi::um::{
     errhandlingapi::GetLastError,
     handleapi::CloseHandle,
-    processthreadsapi::{OpenProcess, SetPriorityClass},
+    processthreadsapi::{OpenProcess, SetPriorityClass, TerminateProcess},
     winbase::{
         ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetProcessAffinityMask, HIGH_PRIORITY_CLASS,
         IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
     },
-    winnt::{HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, SERVICE_WIN32},
+    winnt::{HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE, SERVICE_WIN32},
     winsvc::*,
 };
 
@@ -28,7 +28,6 @@ unsafe fn from_wide(p: *const u16) -> String {
 
 #[derive(Clone)]
 pub struct Svc {
-    pub name: String,
     pub display: String,
     pub pid: u32,
 }
@@ -54,7 +53,6 @@ pub fn services() -> Vec<Svc> {
             for i in 0..cnt as usize {
                 let e = &*arr.add(i);
                 out.push(Svc {
-                    name: from_wide(e.lpServiceName),
                     display: from_wide(e.lpDisplayName),
                     pid: e.ServiceStatusProcess.dwProcessId,
                 });
@@ -84,6 +82,10 @@ fn with_proc<T>(pid: u32, access: u32, f: impl FnOnce(HANDLE) -> T) -> Option<T>
         CloseHandle(h);
         Some(r)
     }
+}
+
+pub fn kill_process(pid: u32) -> bool {
+    with_proc(pid, PROCESS_TERMINATE, |h| unsafe { TerminateProcess(h, 1) != 0 }).unwrap_or(false)
 }
 
 pub fn set_priority(pid: u32, class: u32) -> bool {

@@ -126,7 +126,7 @@ fn shell_sid(session: u32) -> Option<String> {
                 if let Some(sid) = process_sid(e.th32ProcessID) {
                     let better = match &best {
                         None => true,
-                        Some((r, bs, _)) => (same, rank) > (*bs, *r) || (same == *bs && rank < *r),
+                        Some((r, bs, _)) => (same && !*bs) || (same == *bs && rank < *r),
                     };
                     if better {
                         best = Some((rank, same, sid));

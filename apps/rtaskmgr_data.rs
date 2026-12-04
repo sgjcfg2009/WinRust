@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, VecDeque},
     time::Instant,
 };
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub const CAP: usize = 60;
 pub const CRITICAL: [&str; 8] = ["system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe"];
@@ -82,15 +82,16 @@ pub struct NicState {
 
 pub struct DataSnap {
     pub procs: Vec<Proc>,
-    pub svcs: Vec<sys::Svc>,
     pub svc_pids: HashMap<u32, Vec<String>>,
     pub series: Series,
-    pub net: HashMap<u32, f64>,
     pub sample: perf::Sample,
     pub sysinfo: perf::SysInfo,
     pub meminfo: perf::MemInfo,
+    pub total_mem: u64,
+    pub used_mem: u64,
     pub cpu_total: f32,
     pub mem_pct: f32,
+    pub etw_active: bool,
     pub ticks: u32,
     pub gpus: Vec<GpuState>,
     pub disks: Vec<DiskState>,
@@ -99,21 +100,23 @@ pub struct DataSnap {
 }
 
 pub struct Data {
-    pub sys: System,
+    pub sys: Option<System>,
     pub procs: Vec<Proc>,
     cur: HashMap<u32, f32>,
     titles: HashMap<u32, String>,
-    pub svcs: Vec<sys::Svc>,
     pub svc_pids: HashMap<u32, Vec<String>>,
     pub startup: Vec<startup::Item>,
     pub series: Series,
     pub cfg: store::Settings,
     pub net: HashMap<u32, f64>,
     pub etw: Option<net::Session>,
+    pub etw_active: bool,
     pub perf: Option<perf::Perf>,
     pub sample: perf::Sample,
     pub sysinfo: perf::SysInfo,
     pub meminfo: perf::MemInfo,
+    pub total_mem: u64,
+    pub used_mem: u64,
     pub res: ResCache,
     pub cpu_total: f32,
     pub mem_pct: f32,
@@ -153,37 +156,47 @@ impl Data {
     }
 
     fn new_inner(cfg: store::Settings, is_admin: bool, with_collectors: bool) -> Data {
-        let sys = match if with_collectors {
-            System::new()
-        } else {
-            System::new_with_specifics(sysinfo::RefreshKind::nothing())
-        } {
-            Ok(s) => s,
-            Err(_) => {
-                sys::start_real_taskmgr("", true);
-                std::process::exit(1);
+        let sys = if with_collectors {
+            match System::new() {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    sys::start_real_taskmgr("", true);
+                    std::process::exit(1);
+                }
             }
+        } else {
+            None
         };
         let etw = if with_collectors && is_admin && cfg.etw { net::start() } else { None };
+        let etw_active = etw.is_some();
         let perf = if with_collectors { perf::Perf::new() } else { None };
-        let sysinfo = if with_collectors { perf::static_info() } else { Default::default() };
+        let mut sysinfo = if with_collectors { perf::static_info() } else { Default::default() };
+        let (total_mem, used_mem) = if let Some(s) = &sys {
+            sysinfo.cpu_brand = s.cpus().first().map_or(String::new(), |c| c.brand().to_string());
+            sysinfo.logical_cpus = s.cpus().len();
+            (s.total_memory(), s.used_memory())
+        } else {
+            (0, 0)
+        };
         Data {
             sys,
             procs: vec![],
             cur: HashMap::new(),
             titles: HashMap::new(),
-            svcs: vec![],
             svc_pids: HashMap::new(),
             startup: vec![],
             series: Series::default(),
             etw,
+            etw_active,
             cfg,
             net: HashMap::new(),
             perf,
             sample: perf::Sample::default(),
             sysinfo,
             meminfo: perf::MemInfo::default(),
-            res: ResCache::new(),
+            total_mem,
+            used_mem,
+            res: if with_collectors { ResCache::empty() } else { ResCache::new() },
             cpu_total: 0.0,
             mem_pct: 0.0,
             ticks: 0,
@@ -204,6 +217,7 @@ impl Data {
 
     pub fn sync_etw(&mut self, want_etw: bool) -> bool {
         if !self.is_admin {
+            self.etw_active = false;
             return false;
         }
         if want_etw && self.etw.is_none() {
@@ -214,22 +228,24 @@ impl Data {
             }
             self.net.clear();
         }
-        self.cfg.etw = self.etw.is_some();
-        self.etw.is_some()
+        self.etw_active = self.etw.is_some();
+        self.cfg.etw = self.etw_active;
+        self.etw_active
     }
 
     pub fn snapshot(&self) -> DataSnap {
         DataSnap {
             procs: self.procs.clone(),
-            svcs: self.svcs.clone(),
             svc_pids: self.svc_pids.clone(),
             series: self.series.clone(),
-            net: self.net.clone(),
             sample: self.sample.clone(),
             sysinfo: self.sysinfo.clone(),
             meminfo: self.meminfo,
+            total_mem: self.total_mem,
+            used_mem: self.used_mem,
             cpu_total: self.cpu_total,
             mem_pct: self.mem_pct,
+            etw_active: self.etw_active,
             ticks: self.ticks,
             gpus: self.gpus.clone(),
             disks: self.disks.clone(),
@@ -240,15 +256,16 @@ impl Data {
 
     pub fn apply_snap(&mut self, s: DataSnap) {
         self.procs = s.procs;
-        self.svcs = s.svcs;
         self.svc_pids = s.svc_pids;
         self.series = s.series;
-        self.net = s.net;
         self.sample = s.sample;
         self.sysinfo = s.sysinfo;
         self.meminfo = s.meminfo;
+        self.total_mem = s.total_mem;
+        self.used_mem = s.used_mem;
         self.cpu_total = s.cpu_total;
         self.mem_pct = s.mem_pct;
+        self.etw_active = s.etw_active;
         self.ticks = s.ticks;
         self.gpus = s.gpus;
         self.disks = s.disks;
@@ -258,26 +275,28 @@ impl Data {
     }
 
     pub fn refresh(&mut self) {
+        let Some(sys) = self.sys.as_mut() else { return };
         let dt = self.prev.elapsed().as_secs_f64().clamp(0.3, 5.0);
         self.prev = Instant::now();
         self.ticks += 1;
         let first = self.ticks == 1;
-        self.sys.refresh_cpu_usage();
-        self.sys.refresh_memory();
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
         let kind = ProcessRefreshKind::nothing()
             .with_cpu()
             .with_memory()
             .with_disk_usage()
             .with_exe(UpdateKind::OnlyIfNotSet)
             .with_cmd(UpdateKind::OnlyIfNotSet);
-        self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
 
-        self.cpu_total = if first { 0.0 } else { self.sys.global_cpu_usage() };
-        let (used, total) = (self.sys.used_memory(), self.sys.total_memory().max(1));
-        self.mem_pct = (100.0 * used as f64 / total as f64) as f32;
-        let cores = self.sys.cpus().len().max(1) as f32;
+        self.cpu_total = if first { 0.0 } else { sys.global_cpu_usage() };
+        self.used_mem = sys.used_memory();
+        self.total_mem = sys.total_memory();
+        self.mem_pct = (100.0 * self.used_mem as f64 / self.total_mem.max(1) as f64) as f32;
+        let cores = sys.cpus().len().max(1) as f32;
         self.cur.clear();
-        for p in self.sys.processes().values() {
+        for p in sys.processes().values() {
             self.cur.insert(p.pid().as_u32(), p.cpu_usage() / cores);
         }
         if self.etw.is_some() {
@@ -308,10 +327,9 @@ impl Data {
             }
         }
         if self.ticks % 15 == 1 {
-            self.svcs = sys::services();
             self.svc_pids.clear();
-            for s in self.svcs.iter().filter(|s| s.pid != 0) {
-                self.svc_pids.entry(s.pid).or_default().push(s.name.clone());
+            for s in sys::services().into_iter().filter(|s| s.pid != 0) {
+                self.svc_pids.entry(s.pid).or_default().push(s.display);
             }
         }
         if self.ticks % 2 == 1 {
@@ -323,7 +341,7 @@ impl Data {
         let titles = &self.titles;
         let gpu_by_pid = &self.sample.gpu_by_pid;
         self.procs.clear();
-        self.procs.extend(self.sys.processes().values().map(|p| {
+        self.procs.extend(sys.processes().values().map(|p| {
             let pid = p.pid().as_u32();
             let d = p.disk_usage();
             Proc {
@@ -385,6 +403,7 @@ impl Data {
                 push(&mut d.s_rd, (ds.rd / 1_048_576.0) as f32);
                 push(&mut d.s_wr, (ds.wr / 1_048_576.0) as f32);
             }
+            self.disks.retain(|d| self.sample.disks.iter().any(|s| s.number == d.number));
             self.disks.sort_by_key(|d| d.number);
             for n in &self.sample.nics {
                 let i = match self.nics.iter().position(|x| x.name == n.name) {
@@ -405,11 +424,7 @@ impl Data {
     }
 }
 
-pub fn process_cmd(d: &Data, pid: u32) -> String {
-    let cached = d.sys.process(Pid::from_u32(pid)).map(|p| p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
-    if !cached.is_empty() {
-        return cached;
-    }
+pub fn process_cmd(pid: u32) -> String {
     winrust_common::proc::cmdline(pid).unwrap_or_default()
 }
 
@@ -437,6 +452,5 @@ mod tests {
         assert!(d.procs.iter().any(|p| p.pid == std::process::id()));
         assert_eq!(d.series.cpu.len(), 1);
         assert!(d.meminfo.processes > 0);
-        assert!(!d.hints().is_empty());
     }
 }

@@ -161,7 +161,6 @@ fn main() {
         nwg::Font::set_global_default(Some(font));
     }
 
-    store::trim_history(10_080);
     let cfg = store::load();
     let startup_asked = ifeo.as_deref().is_some_and(|a| a.to_lowercase().contains("/startup"));
     let page = if startup_asked { Page::Startup } else { NAV.get(cfg.view).map_or(Page::Processes, |n| n.0) };
@@ -230,6 +229,8 @@ fn main() {
         toast: None,
         lay: None,
         last_click: None,
+        autostart: startup::self_autostart(),
+        mouse_tracked: false,
     };
     let (bg_tx, bg_rx) = std::sync::mpsc::channel::<BgCmd>();
     let sampling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -259,7 +260,7 @@ fn main() {
     app.apply_theme();
 
     let Some(hwnd) = app.win.handle.hwnd() else { return };
-    {
+    let bg_thread = {
         let hw_val = hwnd as isize;
         let bg_cfg = cfg.clone();
         let bg_sampling = sampling.clone();
@@ -268,6 +269,9 @@ fn main() {
             winrust_common::set_background_io_thread();
             let mut bg_data = Data::new(bg_cfg);
             if want_startup {
+                if bg_data.is_admin {
+                    let _ = startup::boot_log();
+                }
                 let list = Box::into_raw(Box::new(startup::list()));
                 unsafe {
                     if PostMessageW(hw_val as _, WM_STARTUP_DONE, list as usize, 0) == 0 {
@@ -275,7 +279,7 @@ fn main() {
                     }
                 }
             }
-            while let Ok(mut cmd) = bg_rx.recv() {
+            while let Ok(cmd) = bg_rx.recv() {
                 let mut do_startup = matches!(cmd, BgCmd::LoadStartup);
                 let mut sample_args: Option<(bool, bool, bool)> = match cmd {
                     BgCmd::Sample { want_gpu_temp, gpu_temp_always, want_etw } => Some((want_gpu_temp, gpu_temp_always, want_etw)),
@@ -295,6 +299,9 @@ fn main() {
                     }
                 }
                 if do_startup {
+                    if bg_data.is_admin {
+                        let _ = startup::boot_log();
+                    }
                     let list = Box::into_raw(Box::new(startup::list()));
                     unsafe {
                         if PostMessageW(hw_val as _, WM_STARTUP_DONE, list as usize, 0) == 0 {
@@ -315,13 +322,12 @@ fn main() {
                         }
                     }
                 }
-                let _ = &mut cmd;
             }
             if let Some(s) = bg_data.etw.take() {
                 crate::net::stop(s);
             }
-        });
-    }
+        })
+    };
     app.tick();
     unsafe { RegisterHotKey(hwnd, 1, (MOD_CONTROL | MOD_ALT) as u32, b'T' as u32) };
 
@@ -456,4 +462,6 @@ fn main() {
         }
     });
     nwg::dispatch_thread_events();
+    let _ = app.bg_tx.send(BgCmd::Stop);
+    let _ = bg_thread.join();
 }

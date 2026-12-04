@@ -796,6 +796,14 @@ fn main() {
 mod tests {
     use super::*;
 
+    fn full_path(idx: &Index, drive: char, rec: u32) -> String {
+        full_path_into(idx, drive, rec, &mut Vec::new())
+    }
+
+    fn query(idx: &Index, drive: char, terms: &[String]) -> (Vec<String>, usize) {
+        super::query(idx, drive, terms, None)
+    }
+
     fn sample() -> Index {
         let mut idx = Index::new();
         idx.insert(5, 0, "Users");

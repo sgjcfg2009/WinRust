@@ -18,7 +18,7 @@ pub struct Res {
 
 pub struct ResCache {
     map: Arc<Mutex<HashMap<String, Option<Res>>>>,
-    tx: mpsc::Sender<String>,
+    tx: Option<mpsc::Sender<String>>,
     pub generic_icon: isize,
 }
 
@@ -108,7 +108,11 @@ impl ResCache {
             let w = wide("shell32.dll");
             if ExtractIconExW(w.as_ptr(), 2, null_mut(), &mut small, 1) > 0 { small as isize } else { 0 }
         };
-        Self { map, tx, generic_icon }
+        Self { map, tx: Some(tx), generic_icon }
+    }
+
+    pub fn empty() -> Self {
+        Self { map: Arc::new(Mutex::new(HashMap::new())), tx: None, generic_icon: 0 }
     }
 
     pub fn get(&self, path: &str) -> Option<Res> {
@@ -118,7 +122,9 @@ impl ResCache {
             Some(v) => v.clone(),
             None => {
                 g.insert(key, None);
-                let _ = self.tx.send(path.to_string());
+                if let Some(tx) = &self.tx {
+                    let _ = tx.send(path.to_string());
+                }
                 None
             }
         }
@@ -132,7 +138,9 @@ impl ResCache {
             Some(None) => 0,
             None => {
                 g.insert(key, None);
-                let _ = self.tx.send(path.to_string());
+                if let Some(tx) = &self.tx {
+                    let _ = tx.send(path.to_string());
+                }
                 0
             }
         }

@@ -266,7 +266,7 @@ impl App {
                     }
                 }
                 _ => {
-                    let on = setting_on(*id, d);
+                    let on = setting_on(*id, d, ui.autostart);
                     let enabled = !(*id == SettingId::Etw && !d.is_admin);
                     let t = R::new(ctl.r - g.px(44.0), r.t + r.h() / 2 - g.px(10.0), ctl.r, r.t + r.h() / 2 + g.px(10.0));
                     g.round(t, g.px(10.0), Some(if on { th.accent } else { th.bg }), Some(if on { th.accent } else { th.dim }));
@@ -280,12 +280,11 @@ impl App {
             }
         }
         g.unclip();
-        let _ = ui;
     }
 
     pub fn draw_performance(&self, g: &G, ui: &Ui, d: &Data, lay: &Lay) {
         let th = g.th;
-        let items = perf_items(d);
+        let items = perf_items(d, th.dark);
         let sel_idx = items.iter().position(|i| i.kind == ui.perf_sel).unwrap_or(0);
         g.fill(lay.perf_list, th.bg);
         for (i, r) in lay.perf_items.iter().enumerate() {
@@ -483,12 +482,12 @@ pub fn setting_text(id: SettingId) -> (&'static str, &'static str) {
     }
 }
 
-pub fn setting_on(id: SettingId, d: &Data) -> bool {
+pub fn setting_on(id: SettingId, d: &Data, autostart: bool) -> bool {
     match id {
         SettingId::Theme => false,
         SettingId::Tray => d.cfg.to_tray,
-        SettingId::Autostart => crate::startup::self_autostart(),
-        SettingId::Etw => d.etw.is_some(),
+        SettingId::Autostart => autostart,
+        SettingId::Etw => d.etw_active,
         SettingId::GpuTemp => d.cfg.gpu_temp_always,
     }
 }
@@ -560,16 +559,15 @@ pub fn conn_name(adapter: &str) -> &'static str {
     }
 }
 
-pub fn perf_items(d: &Data) -> Vec<PerfItem<'_>> {
-    let dark = d.cfg.theme != 0 && (d.cfg.theme == 1 || crate::sys::system_dark());
+pub fn perf_items(d: &Data, dark: bool) -> Vec<PerfItem<'_>> {
     let col = |i| series_color(i, dark);
     let s = &d.series;
     let last = |q: &VecDeque<f32>| q.back().copied().unwrap_or(0.0);
     let si = &d.sysinfo;
     let speed = si.base_mhz as f32 * d.sample.cpu_perf.max(1.0) / 100.0 / 1000.0;
-    let total = d.sys.total_memory();
-    let used = d.sys.used_memory();
-    let cpu_brand = d.sys.cpus().first().map_or(String::new(), |c| c.brand().to_string());
+    let total = d.total_mem;
+    let used = d.used_mem;
+    let cpu_brand = si.cpu_brand.clone();
     let m = &d.meminfo;
     let ms = |x: f64| format!("{} MB/s", dec(x / 1_048_576.0, 1));
     let gspec = |label: &str, right: &str, q, color, ymax| GraphSpec { label: label.into(), right: right.into(), series: vec![(q, color)], ymax };
@@ -609,8 +607,8 @@ pub fn perf_items(d: &Data) -> Vec<PerfItem<'_>> {
                 stat_cols: 2,
                 facts: vec![
                     ("Base speed:".into(), format!("{} GHz", dec(si.base_mhz as f64 / 1000.0, 2))),
-                    ("Cores:".into(), sysinfo::System::physical_core_count().unwrap_or(0).to_string()),
-                    ("Logical processors:".into(), d.sys.cpus().len().to_string()),
+                    ("Cores:".into(), si.physical_cpus.to_string()),
+                    ("Logical processors:".into(), si.logical_cpus.to_string()),
                     ("Virtualization:".into(), if si.virt { "Enabled" } else { "Disabled" }.into()),
                     ("L3 cache:".into(), mb_cache(si.l3)),
                 ],
@@ -792,7 +790,7 @@ mod tests {
         DiskState {
             number,
             letters: letters.into(),
-            info: crate::hw::DiskInfo { number, model: "TEST_DISK".into(), kind: "HDD".into(), bus: "SATA".into(), capacity: 2 << 40, formatted: 0 },
+            info: crate::hw::DiskInfo { number, model: "TEST_DISK".into(), kind: "HDD".into(), bus: "SATA".into(), capacity: 2 << 40 },
             formatted: 1 << 40,
             active: 0.0,
             rd: 0.0,
@@ -822,22 +820,16 @@ mod tests {
         d.disks = vec![disk(0, "C:"), disk(1, "D: E:")];
         d.nics = vec![nic("Intel Wi-Fi 6 AX200"), nic("Realtek PCIe GbE Family Controller"), nic("Qualcomm Wireless 802.11ac")];
         d.gpus = vec![gpu("Intel UHD Graphics", 0x8086), gpu("AMD Radeon RX", 0x1002)];
-        let items = perf_items(&d);
+        let items = perf_items(&d, true);
         let titles: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
-        assert_eq!(titles, ["ЦП", "Память", "Диск 0 (C:)", "Диск 1 (D: E:)", "Wi-Fi", "Ethernet", "Wi-Fi 2", "GPU 0", "GPU 1"]);
+        assert_eq!(titles, ["CPU", "Memory", "Disk 0 (C:)", "Disk 1 (D: E:)", "Wi-Fi", "Ethernet", "Wi-Fi 2", "GPU 0", "GPU 1"]);
         assert_eq!(perf_kinds(&d).len(), items.len());
         let g1 = items.last().unwrap();
         assert!(g1.facts.iter().any(|f| f.0.contains("DirectX") && f.1.contains("12")));
-        assert!(g1.facts.iter().any(|f| f.0.contains("расположение") && f.1.contains("PCI")));
+        assert!(g1.facts.iter().any(|f| f.0.contains("Physical location") && f.1.contains("PCI")));
         assert!(g1.line2.contains("55 °C"));
         let d1 = &items[3];
-        assert!(d1.facts.iter().any(|f| f.0.contains("Системный") && f.1 == "Нет"));
+        assert!(d1.facts.iter().any(|f| f.0.contains("System disk") && f.1 == "No"));
         assert_eq!(conn_name("Bluetooth Device (Personal Area Network)"), "Bluetooth");
-    }
-
-    #[test]
-    fn driver_date_is_converted_to_russian_order() {
-        assert_eq!(ru_date("10-19-2026"), "19.10.2026");
-        assert_eq!(ru_date("garbage"), "garbage");
     }
 }

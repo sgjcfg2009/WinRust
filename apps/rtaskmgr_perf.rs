@@ -27,8 +27,8 @@ pub struct Perf {
     buf: Vec<u64>,
     name_buf: String,
     by_type: HashMap<String, f64>,
-    by_pid_type: HashMap<(u32, String), f64>,
-    per_type: HashMap<((u32, i32), String), f64>,
+    by_pid_type: HashMap<u32, HashMap<String, f64>>,
+    per_type: HashMap<(u32, i32), HashMap<String, f64>>,
     rd: HashMap<String, f64>,
     wr: HashMap<String, f64>,
     lat: HashMap<String, f64>,
@@ -191,8 +191,12 @@ impl Perf {
         let by_pid_type = &mut self.by_pid_type;
         let per_type = &mut self.per_type;
         by_type.clear();
-        by_pid_type.clear();
-        per_type.clear();
+        for m in by_pid_type.values_mut() {
+            m.clear();
+        }
+        for m in per_type.values_mut() {
+            m.clear();
+        }
         Self::for_each_array(&self.gpu_eng, &mut self.buf, &mut self.name_buf, |name, v| {
             let pid = name.strip_prefix("pid_").and_then(|r| r.split('_').next()).and_then(|p| p.parse::<u32>().ok());
             let ty = name.rsplit("engtype_").next().unwrap_or("");
@@ -202,25 +206,30 @@ impl Perf {
                 by_type.insert(ty.to_string(), v);
             }
             if let Some(pid) = pid {
-                if let Some(cur) = by_pid_type.iter_mut().find(|((p, t), _)| *p == pid && t == ty) {
-                    *cur.1 += v;
+                let m = by_pid_type.entry(pid).or_default();
+                if let Some(cur) = m.get_mut(ty) {
+                    *cur += v;
                 } else {
-                    by_pid_type.insert((pid, ty.to_string()), v);
+                    m.insert(ty.to_string(), v);
                 }
             }
             if let Some(l) = parse_luid(name) {
-                if let Some(cur) = per_type.iter_mut().find(|((lu, t), _)| *lu == l && t == ty) {
-                    *cur.1 += v;
+                let m = per_type.entry(l).or_default();
+                if let Some(cur) = m.get_mut(ty) {
+                    *cur += v;
                 } else {
-                    per_type.insert((l, ty.to_string()), v);
+                    m.insert(ty.to_string(), v);
                 }
             }
         });
         s.gpu_total = by_type.values().cloned().fold(0.0, f64::max).min(100.0) as f32;
-        for (&(pid, _), &v) in by_pid_type.iter() {
-            let e = s.gpu_by_pid.entry(pid).or_insert(0.0);
-            *e = e.max(v.min(100.0) as f32);
+        for (&pid, m) in by_pid_type.iter() {
+            let max_v = m.values().copied().fold(0.0f64, f64::max).min(100.0) as f32;
+            if max_v > 0.0 {
+                s.gpu_by_pid.insert(pid, max_v);
+            }
         }
+        by_pid_type.retain(|_, m| !m.is_empty());
         Self::for_each_array(&self.gpu_ded, &mut self.buf, &mut self.name_buf, |name, v| {
             s.gpu_ded += v as u64;
             if let Some(l) = parse_luid(name) {
@@ -234,10 +243,16 @@ impl Perf {
             }
         });
 
-        for ((l, ty), v) in per_type.drain() {
+        for (&l, m) in per_type.iter() {
+            if m.is_empty() {
+                continue;
+            }
             let g = s.gpus.entry(l).or_default();
-            g.types.insert(ty, v.min(100.0) as f32);
-            g.total = g.total.max(v.min(100.0) as f32);
+            for (ty, &v) in m {
+                let val = v.min(100.0) as f32;
+                g.types.insert(ty.clone(), val);
+                g.total = g.total.max(val);
+            }
         }
 
         let (rd, wr, lat) = (&mut self.rd, &mut self.wr, &mut self.lat);
@@ -324,6 +339,9 @@ pub struct SysInfo {
     pub base_mhz: u32,
     pub l3: u64,
     pub virt: bool,
+    pub cpu_brand: String,
+    pub physical_cpus: usize,
+    pub logical_cpus: usize,
 }
 
 fn reg_dword(sub: &str, name: &str) -> Option<u32> {
@@ -362,7 +380,8 @@ fn base_mhz() -> u32 {
     unsafe extern "system" {
         fn CallNtPowerInformation(level: i32, input: *const u8, in_len: u32, output: *mut u8, out_len: u32) -> i32;
     }
-    let mut buf = vec![0u8; 24 * 64];
+    let cpus = std::thread::available_parallelism().map_or(64, |n| n.get()).max(64);
+    let mut buf = vec![0u8; 24 * cpus];
     let rc = unsafe { CallNtPowerInformation(11 , std::ptr::null(), 0, buf.as_mut_ptr(), buf.len() as u32) };
     if rc == 0 {
         let max = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
@@ -378,6 +397,9 @@ pub fn static_info() -> SysInfo {
         base_mhz: base_mhz(),
         l3: l3_cache(),
         virt: unsafe { winapi::um::processthreadsapi::IsProcessorFeaturePresent(21) } != 0 || (std::arch::x86_64::__cpuid(1).ecx >> 31) & 1 == 1,
+        cpu_brand: String::new(),
+        physical_cpus: sysinfo::System::physical_core_count().unwrap_or(0),
+        logical_cpus: 0,
     }
 }
 

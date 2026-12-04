@@ -75,6 +75,8 @@ pub struct Ui {
     pub toast: Option<(String, Instant)>,
     pub lay: Option<Lay>,
     pub last_click: Option<(Instant, String)>,
+    pub autostart: bool,
+    pub mouse_tracked: bool,
 }
 
 impl Ui {
@@ -491,14 +493,22 @@ impl App {
             let content = ui.rows.len() as f64 * (ROW_H * s).round();
             if content > area_h {
                 let thumb = ((area_h / content) * area_h).max(24.0 * s);
-                ui.scroll = (s0 + (y - sy) as f64 * (content - area_h) / (area_h - thumb)).clamp(0.0, content - area_h);
-                redraw = true;
+                if area_h > thumb + 1.0 {
+                    ui.scroll = (s0 + (y - sy) as f64 * (content - area_h) / (area_h - thumb)).clamp(0.0, content - area_h);
+                    redraw = true;
+                }
             }
         }
+        let should_track = !ui.mouse_tracked;
+        if should_track {
+            ui.mouse_tracked = true;
+        }
         drop(ui);
-        unsafe {
-            let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-            TrackMouseEvent(&mut t);
+        if should_track {
+            unsafe {
+                let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                TrackMouseEvent(&mut t);
+            }
         }
         if redraw {
             self.invalidate();
@@ -508,6 +518,7 @@ impl App {
     pub fn on_mouse_leave(&self) {
         let mut ui = self.ui.borrow_mut();
         ui.hit = Hit::None;
+        ui.mouse_tracked = false;
         drop(ui);
         self.invalidate();
     }
@@ -597,6 +608,9 @@ impl App {
 
     pub fn on_wheel(&self, delta: i16) {
         let mut ui = self.ui.borrow_mut();
+        if !ui.has_table() {
+            return;
+        }
         ui.scroll -= delta as f64 / 120.0 * 3.0 * (ROW_H * self.scale.get()).round();
         drop(ui);
         self.invalidate();
@@ -734,7 +748,9 @@ impl App {
     pub fn apply_sample(&self, snap: Box<DataSnap>) {
         self.data.borrow_mut().apply_snap(*snap);
         if !self.hidden() {
-            self.rebuild();
+            if self.ui.borrow().page != Page::Startup {
+                self.rebuild();
+            }
             self.invalidate();
         }
     }
@@ -828,7 +844,8 @@ impl App {
                 let items = self.more_menu();
                 let r = self.ui.borrow().lay.as_ref().and_then(|l| l.buttons.iter().find(|x| x.1 == Btn::More).map(|x| x.0));
                 if let Some(r) = r {
-                    let (x, y) = self.to_screen(hwnd, r.r - 220, r.b + 2);
+                    let off = (220.0 * self.scale.get()).round() as i32;
+                    let (x, y) = self.to_screen(hwnd, r.r - off, r.b + 2);
                     if let Some(a) = self.show_menu(hwnd, &items, x, y) {
                         self.do_act(a);
                     }
@@ -844,6 +861,9 @@ impl App {
             SettingId::Theme => {
                 let s = self.scale.get();
                 let ctl_l = r.r - (200.0 * s) as i32;
+                if x < ctl_l {
+                    return;
+                }
                 let seg = ((x - ctl_l) / (((200.0 * s) as i32 - (16.0 * s) as i32) / 3).max(1)).clamp(0, 2);
                 self.do_act(Act::SetTheme(seg as u8));
             }
@@ -905,12 +925,13 @@ impl App {
 
     pub fn tray_menu(&self) -> Vec<MI> {
         let d = self.data.borrow();
+        let autostart = self.ui.borrow().autostart;
         vec![
             MI::Item("Show window", Act::ShowWindow),
             MI::Sep,
             MI::Check("Closing the window minimizes to tray", Act::ToggleTray, d.cfg.to_tray),
-            MI::Check("Start with Windows", Act::ToggleAutostart, startup::self_autostart()),
-            MI::Check("Per-process network (ETW, administrator)", Act::ToggleEtw, d.etw.is_some()),
+            MI::Check("Start with Windows", Act::ToggleAutostart, autostart),
+            MI::Check("Per-process network (ETW, administrator)", Act::ToggleEtw, d.etw_active),
             MI::Sep,
         ]
         .into_iter()
@@ -979,10 +1000,12 @@ impl App {
                 return;
             }
             Act::ToggleAutostart => {
-                let want = !startup::self_autostart();
+                let want = !self.ui.borrow().autostart;
                 let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
                 let ok = startup::set_self_autostart(want, &exe);
-                self.toast(match (ok, startup::self_autostart()) {
+                let actual = startup::self_autostart();
+                self.ui.borrow_mut().autostart = actual;
+                self.toast(match (ok, actual) {
                     (true, true) => "The program will start with Windows (straight to the tray)",
                     (true, false) => "Autostart is disabled",
                     _ => "Could not change autostart",
@@ -1043,7 +1066,7 @@ impl App {
         if matches!(act, Act::EndTask | Act::EndTree | Act::Suspend(true)) {
             let d = self.data.borrow();
             let total = pids.len();
-            pids.retain(|&p| d.sys.process(sysinfo::Pid::from_u32(p)).is_none_or(|x| !CRITICAL.contains(&x.name().to_string_lossy().to_lowercase().as_str())));
+            pids.retain(|&p| d.procs.iter().find(|x| x.pid == p).is_none_or(|x| !CRITICAL.contains(&x.name.to_lowercase().as_str())));
             if pids.len() < total {
                 drop(d);
                 self.toast("Critical system processes (csrss, lsass, smss, etc.) are protected and skipped");
@@ -1060,17 +1083,15 @@ impl App {
         };
         match act {
             Act::EndTask => {
-                let d = self.data.borrow();
-                let ok = pids.iter().filter(|&&p| d.sys.process(sysinfo::Pid::from_u32(p)).is_some_and(|x| x.kill())).count();
-                drop(d);
+                let ok = pids.iter().filter(|&&p| sys::kill_process(p)).count();
                 report("Ending", ok);
             }
             Act::EndTree => {
                 let d = self.data.borrow();
                 let parents: HashMap<u32, u32> = d.procs.iter().map(|p| (p.pid, p.ppid)).collect();
-                let all = descendants(&parents, &pids);
-                let ok = all.iter().filter(|&&p| d.sys.process(sysinfo::Pid::from_u32(p)).is_some_and(|x| x.kill())).count();
                 drop(d);
+                let all = descendants(&parents, &pids);
+                let ok = all.iter().filter(|&&p| sys::kill_process(p)).count();
                 self.toast(&format!("Ended {ok} of {} (with children)", all.len()));
             }
             Act::Prio(c) => report("Priority", pids.iter().filter(|&&p| sys::set_priority(p, c)).count()),
@@ -1106,9 +1127,7 @@ impl App {
                 }
             }
             Act::CopyCmd => {
-                let d = self.data.borrow();
-                let cmd = process_cmd(&d, pids[0]);
-                drop(d);
+                let cmd = process_cmd(pids[0]);
                 if cmd.is_empty() {
                     self.toast("Command line unavailable for this process");
                 } else {
@@ -1158,7 +1177,7 @@ impl App {
             let d = self.data.borrow();
             match d.startup.iter().find(|s| s.key() == row.key) {
                 Some(it) => match startup::set_enabled(it, on) {
-                    Ok(()) => format!("«{}»: {}", it.name, if on { "enabled" } else { "disabled - will not start with Windows" }),
+                    Ok(()) => format!("'{}': {}", it.name, if on { "enabled" } else { "disabled - will not start with Windows" }),
                     Err(5) => format!("'{}': administrator rights needed", it.name),
                     Err(e) => format!("'{}': Win32 error {e}", it.name),
                 },

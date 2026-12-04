@@ -17,8 +17,6 @@ use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
 #[path = "topbar_clip.rs"]
 mod clip;
-#[path = "topbar_genie.rs"]
-mod genie;
 #[path = "topbar_fly.rs"]
 mod fly;
 #[path = "topbar_quick.rs"]
@@ -1792,10 +1790,17 @@ unsafe fn bar_anim_tick(hwnd: HWND) {
     }
 }
 
+fn animations_enabled() -> bool {
+    unsafe {
+        let mut ai = ANIMATIONINFO { cbSize: size_of::<ANIMATIONINFO>() as u32, iMinAnimate: 0 };
+        SystemParametersInfoW(SPI_GETANIMATION, ai.cbSize, &mut ai as *mut _ as *mut core::ffi::c_void, 0) != 0 && ai.iMinAnimate != 0
+    }
+}
+
 unsafe fn bar_step(hwnd: HWND) {
     let target = if FULLSCREEN.load(Relaxed) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
     BAR_TARGET.set(target);
-    if !FULLSCREEN.load(Relaxed) && genie::animations_enabled() && (BAR_P.get() - target).abs() > 0.001 {
+    if !FULLSCREEN.load(Relaxed) && animations_enabled() && (BAR_P.get() - target).abs() > 0.001 {
         BAR_FROM.set(BAR_P.get());
         BAR_T0.set(now_ms());
         if target > 0.0 && IsWindowVisible(hwnd) == 0 {
@@ -3174,7 +3179,6 @@ unsafe fn vdesk_restore_all() {
 }
 
 unsafe fn close_window(w: HWND) {
-    genie::close(w, dock_rect_for(w));
     if PostMessageW(w, WM_CLOSE, 0, 0) == 0 {
         let mut pid = 0u32;
         GetWindowThreadProcessId(w, &mut pid);
@@ -3712,12 +3716,10 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     let fg = GetForegroundWindow();
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
                         minimize_window(fg);
-                    } else if !genie::is_animating(w) {
-                        if IsIconic(w) != 0 {
-                            restore_window(w);
-                        } else {
-                            force_fg(w);
-                        }
+                    } else if IsIconic(w) != 0 {
+                        restore_window(w);
+                    } else {
+                        force_fg(w);
                     }
                 }
                 _ => {}
@@ -3750,22 +3752,15 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
     (*info).rc = RECT { left: x, top, right: x + l.bw, bottom: top + bar_h() - sc(8) };
 }
 
-unsafe fn dock_rect_for(w: HWND) -> RECT {
-    let bar = BAR.load(Relaxed) as HWND;
-    if !bar.is_null() {
-        let mut info = ShellHookInfo { hwnd: w, rc: zeroed() };
-        min_rect(&mut info, bar);
-        return info.rc;
-    }
-    RECT { left: 0, top: 0, right: 40, bottom: 40 }
-}
-
 pub(crate) unsafe fn minimize_window(w: HWND) {
-    genie::minimize(w, dock_rect_for(w));
+    ShowWindowAsync(w, SW_MINIMIZE);
 }
 
 pub(crate) unsafe fn restore_window(w: HWND) {
-    genie::restore(w, dock_rect_for(w));
+    if IsIconic(w) != 0 {
+        ShowWindowAsync(w, SW_RESTORE);
+    }
+    force_fg(w);
 }
 
 unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
@@ -3803,9 +3798,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return 1;
         }
         let code = wp & 0x7FFF;
-        if code == 2 && lp != 0 {
-            genie::forget(lp as HWND);
-        }
         if code == 6 && lp != 0 {
             queue_badge_refresh(lp as HWND);
         }
