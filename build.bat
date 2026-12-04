@@ -120,12 +120,12 @@ if (-not $cargoCmd) {
     $cargoCmd = Join-Path $localCargoBin 'cargo.exe'
 } else {
     Write-Host "[Tools] Using Cargo: $cargoCmd"
-    if (-not $hasMSVC) {
-        $rustupCmd = Get-Command rustup.exe -ErrorAction SilentlyContinue
-        if ($rustupCmd) {
+    $rustupCmd = Get-Command rustup.exe -ErrorAction SilentlyContinue
+    if ($rustupCmd) {
+        if (-not $hasMSVC) {
             & $rustupCmd.Source toolchain install "stable-$targetTriple" --profile minimal | Out-Null
-            $env:RUSTUP_TOOLCHAIN = "stable-$targetTriple"
         }
+        $env:RUSTUP_TOOLCHAIN = "stable-$targetTriple"
     }
 }
 

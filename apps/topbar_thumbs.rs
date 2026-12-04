@@ -317,9 +317,10 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
             } else {
                 hide_preview();
                 if IsIconic(w) != 0 {
-                    ShowWindowAsync(w, SW_RESTORE);
+                    crate::restore_window(w);
+                } else {
+                    force_fg(w);
                 }
-                force_fg(w);
             }
         }
         WM_TIMER if wp == 1 => {

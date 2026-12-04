@@ -16,7 +16,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
     let yes = args.iter().any(|a| a == "--yes");
     let words: Vec<&str> = args.iter().map(String::as_str).filter(|&a| a != "--yes").collect();
     let find = |n: &str| PLUGINS.iter().position(|p| p.name == n);
-    let usage = "usage: plugin-launcher list | install <plugin>...|all --yes | update <plugin>|all | uninstall <plugin> | rollback --yes";
+    let usage = "usage: plugin-launcher list | install <plugin>...|all --yes | update <plugin>|all | uninstall <plugin>|all --yes | rollback --yes";
     let result = match words.as_slice() {
         ["list"] => {
             for p in PLUGINS {
@@ -77,6 +77,8 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             Some(i) if !(PLUGINS[i].installed)() => return { say(&format!("{n} is not installed (use install)")); 2 },
             Some(i) => install_plugin(i),
         },
+        ["uninstall", "all"] if yes => rollback(),
+        ["uninstall", "all"] => return { say("Removes every installed plugin. Repeat with --yes."); 2 },
         ["uninstall", n] => match find(n) {
             None => return { say(&format!("unknown plugin: {n}")); 2 },
             Some(i) if !(PLUGINS[i].installed)() => return { say(&format!("{n} is not installed")); 0 },

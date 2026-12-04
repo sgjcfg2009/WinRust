@@ -5,6 +5,21 @@ pub(crate) const WINRUST_KEY_TAG: usize = 0x5752_5354;
 enum HookTask {
     DummyKey,
     RunBox,
+    OpenFiles,
+    ToggleDesktop,
+    OpenSettings,
+}
+
+fn open_files() {
+    use std::{path::PathBuf, process::{Command, Stdio}, sync::OnceLock};
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    let exe = EXE.get_or_init(|| {
+        let mine = std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join(r"plugin-launcher\bin\rust-explorer.exe"));
+        let beside = std::env::current_exe().ok().map(|e| e.with_file_name("rust-explorer.exe"));
+        let installed = std::env::var_os("ProgramFiles").map(|b| PathBuf::from(b).join(r"rust-explorer\rust-explorer.exe"));
+        [installed, mine, beside].into_iter().flatten().filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p))).max().map(|(_, p)| p).unwrap_or_else(|| "explorer.exe".into())
+    });
+    let _ = Command::new(exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
 fn hook_worker() -> &'static std::sync::mpsc::Sender<HookTask> {
@@ -20,9 +35,15 @@ fn hook_worker() -> &'static std::sync::mpsc::Sender<HookTask> {
             }
             while let Ok(task) = rx.recv() {
                 unsafe {
-                    keys(&[0xE8]);
-                    if matches!(task, HookTask::RunBox) {
-                        run_box();
+                    match task {
+                        HookTask::DummyKey => keys(&[0xE8]),
+                        HookTask::RunBox => {
+                            keys(&[0xE8]);
+                            run_box();
+                        }
+                        HookTask::OpenFiles => open_files(),
+                        HookTask::ToggleDesktop => winrust_common::desktop::toggle(),
+                        HookTask::OpenSettings => winrust_common::settings::open("ms-settings:"),
                     }
                 }
             }
@@ -136,7 +157,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             }
         }
         if !injected {
-            if matches!(vk, 0x2C | 0x53 | 0x31..=0x39 | 0x20 | 0x52 | 0x09 | 0x58 | 0x25 | 0x27 | 0x44 | 0x73) {
+            if matches!(vk, 0x2C | 0x53 | 0x31..=0x39 | 0x20 | 0x52 | 0x09 | 0x58 | 0x25 | 0x27 | 0x44 | 0x45 | 0x49 | 0x73) {
                 let win = held(VK_LWIN) || held(VK_RWIN);
                 if !exp_up && win && held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) && matches!(vk as u16, 0x25 | 0x27 | 0x44 | 0x73) {
                     if down {
@@ -182,10 +203,13 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                         }
                         return 1;
                     }
-                    if no_shift && matches!(vk as u16, 0x52 | 0x09 | 0x58) {
+                    if no_shift && matches!(vk as u16, 0x44 | 0x45 | 0x49 | 0x52 | 0x09 | 0x58) {
                         if down {
                             WIN_ALONE.store(false, Relaxed);
                             match vk as u16 {
+                                0x44 => { let _ = hook_worker().send(HookTask::ToggleDesktop); }
+                                0x45 => { let _ = hook_worker().send(HookTask::OpenFiles); }
+                                0x49 => { let _ = hook_worker().send(HookTask::OpenSettings); }
                                 0x52 => { let _ = hook_worker().send(HookTask::RunBox); }
                                 0x09 => {
                                     let _ = hook_worker().send(HookTask::DummyKey);
@@ -203,9 +227,10 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             }
             if vk == VK_LWIN as u32 || vk == VK_RWIN as u32 {
                 if down {
-                    WIN_ALONE.store(true, Relaxed);
+                    if !WIN_ALONE.swap(true, Relaxed) {
+                        let _ = hook_worker().send(HookTask::DummyKey);
+                    }
                 } else if WIN_ALONE.swap(false, Relaxed) {
-                    let _ = hook_worker().send(HookTask::DummyKey);
                     PostMessageW(bar, WIN_START, 0, 0);
                 }
             } else if down {

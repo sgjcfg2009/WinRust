@@ -2,17 +2,37 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use std::{cell::Cell, collections::HashMap, path::Path};
-use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System::SystemInformation::GetTickCount64, UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, ReleaseCapture, SetCapture, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent}};
+use windows_sys::Win32::{
+    Graphics::{
+        Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute},
+        Gdi::*,
+        GdiPlus::{
+            CombineModeReplace, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromScan0,
+            GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1,
+            GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDisposeImage, GdipDrawImageRectI,
+            GdipDrawPath, GdipFillPath, GdipFillRectangle, GdipGetImageGraphicsContext, GdipResetClip, GdipResetPath,
+            GdipSetClipPath, GdipSetInterpolationMode, GdipSetPixelOffsetMode,
+            GdipSetSmoothingMode, GpBitmap, GpBrush, GpGraphics, GpImage, GpPath, GpPen,
+            InterpolationModeHighQualityBicubic, PixelOffsetModeHalf, SmoothingModeAntiAlias,
+            UnitPixel,
+        },
+    },
+    System::SystemInformation::GetTickCount64,
+    UI::{
+        Controls::{ImageList_GetIcon, MARGINS},
+        Input::KeyboardAndMouse::{GetFocus, GetKeyState, ReleaseCapture, SetCapture, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent},
+    },
+};
 
-pub use winrust_common::style::{pal, ui_face};
-pub fn listbg() -> u32 { if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, pal().text, 0.015) } }
-pub fn toolbar_bg() -> u32 { if winrust_common::style::style().light() { mix(pal().bg, 0x00FF_FFFF, 0.5) } else { mix(pal().bg, pal().text, 0.045) } }
-pub fn cmd_bg() -> u32 { if winrust_common::style::style().light() { pal().bg } else { mix(pal().bg, pal().text, 0.022) } }
-pub fn pill() -> u32 { if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, pal().text, 0.065) } }
+pub use winrust_common::style::{effective_ex_glass as ex_glass, ex_glass as ex_glass_raw, pal, rgb, ui_face};
+pub fn listbg() -> u32 { if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, pal().text, 0.025) } }
+pub fn toolbar_bg() -> u32 { if winrust_common::style::style().light() { mix(pal().bg, 0x00FF_FFFF, 0.55) } else { mix(pal().bg, pal().text, 0.055) } }
+pub fn cmd_bg() -> u32 { if winrust_common::style::style().light() { pal().bg } else { mix(pal().bg, pal().text, 0.03) } }
+pub fn pill() -> u32 { if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, pal().text, 0.09) } }
 pub fn off() -> u32 { mix(pal().dim, pal().bg, 0.45) }
 
-pub const CHROME_H: i32 = 122;
-pub const STATUS_H: i32 = 26;
+pub const CHROME_H: i32 = 92;
+pub const STATUS_H: i32 = 34;
 pub const WM_UI: u32 = WM_APP + 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -31,6 +51,7 @@ const MORE_BTN: i32 = 15;
 const WIN_MIN: i32 = 16;
 const WIN_MAX: i32 = 17;
 const WIN_CLOSE: i32 = 18;
+const GLASS_BTN: i32 = 19;
 const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}"];
 const TAB: i32 = 100;
 const CLOSE: i32 = 200;
@@ -121,6 +142,95 @@ pub fn font(px: i32, weight: i32, face: &str) -> isize {
     unsafe { CreateFontW(-sc(px), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, w(face).as_ptr()) as isize }
 }
 
+unsafe fn set_wca_accent(hwnd: HWND, state: u32, gradient_color: u32) {
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: i32,
+    }
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut core::ffi::c_void,
+        cb_data: usize,
+    }
+    type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+    static FN: std::sync::OnceLock<Option<SetWcaFn>> = std::sync::OnceLock::new();
+    let f = *FN.get_or_init(|| {
+        let u32_mod = GetModuleHandleW(w("user32.dll").as_ptr());
+        if u32_mod.is_null() { return None; }
+        let p = windows_sys::Win32::System::LibraryLoader::GetProcAddress(u32_mod, b"SetWindowCompositionAttribute\0".as_ptr());
+        p.map(|addr| std::mem::transmute::<_, SetWcaFn>(addr))
+    });
+    if let Some(set_wca) = f {
+        let mut pol = AccentPolicy {
+            accent_state: state,
+            accent_flags: if state == 4 { 2 } else { 0 },
+            gradient_color,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: 19,
+            pv_data: &mut pol as *mut AccentPolicy as *mut core::ffi::c_void,
+            cb_data: size_of::<AccentPolicy>(),
+        };
+        set_wca(hwnd, &mut data);
+    }
+}
+
+pub unsafe fn apply_explorer_glass(h: HWND) {
+    if h.is_null() || crate::desk() { return; }
+    let g = ex_glass();
+    let m = if g == 0 {
+        MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 }
+    } else {
+        MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }
+    };
+    let _ = DwmExtendFrameIntoClientArea(h, &m);
+    let no_border: u32 = 0xFFFF_FFFE;
+    let _ = DwmSetWindowAttribute(h, 34, &no_border as *const _ as *const _, size_of::<u32>() as u32);
+    let dark: i32 = if winrust_common::style::style().light() { 0 } else { 1 };
+    let _ = DwmSetWindowAttribute(h, 20, &dark as *const _ as *const _, size_of::<i32>() as u32);
+    let backdrop: u32 = match g {
+        1 => 2,
+        2 | 4 => 3,
+        _ => 1,
+    };
+    let hr = DwmSetWindowAttribute(h, 38, &backdrop as *const _ as *const _, size_of::<u32>() as u32);
+    if hr != 0 && matches!(g, 1 | 2 | 4) {
+        set_wca_accent(h, 3, 0);
+    } else if hr == 0 {
+        set_wca_accent(h, 0, 0);
+    }
+    let blk = GetStockObject(BLACK_BRUSH as i32) as usize;
+    let old = SetClassLongPtrW(
+        h,
+        GCLP_HBRBACKGROUND,
+        if g == 0 { CreateSolidBrush(pal().bg) as isize } else { blk as isize },
+    );
+    if old != 0 && old != blk {
+        DeleteObject(old as HGDIOBJ);
+    }
+}
+
+pub unsafe fn glass_menu(h: HWND) {
+    let cur = ex_glass_raw();
+    let items = [
+        MenuItem::new(1, "Auto (Follow Taskbar)", "\u{E770}").checked(cur == 0),
+        MenuItem::new(5, "Liquid Glass", "\u{F4A5}").sep().checked(cur == 4),
+        MenuItem::new(3, "Acrylic", "\u{E790}").checked(cur == 2),
+        MenuItem::new(2, "Blur", "\u{E727}").checked(cur == 1),
+        MenuItem::new(4, "Clear", "\u{E706}").checked(cur == 3),
+        MenuItem::new(6, "Solid", "\u{E793}").checked(cur == 5),
+    ];
+    if let Some(id) = popup_menu(h, &items) {
+        winrust_common::style::set_ex_glass((id - 1) as u8);
+        restyle(h);
+    }
+}
+
 pub fn dark_title(h: HWND) {
     unsafe {
         let set = |attr: u32, v: i32| { DwmSetWindowAttribute(h, attr, &v as *const _ as _, 4); };
@@ -173,13 +283,13 @@ pub unsafe fn restyle(h: HWND) {
     for f in PC_FONTS.replace([0; 4]).into_iter().filter(|&f| f != 0) { DeleteObject(f as HGDIOBJ); }
     for f in MENU_FONTS.replace([0; 2]).into_iter().filter(|&f| f != 0) { DeleteObject(f as HGDIOBJ); }
     for f in HDR_FONTS.replace([0; 2]).into_iter().filter(|&f| f != 0) { DeleteObject(f as HGDIOBJ); }
-    for f in [STATUS_FONT.replace(0), LIST_ICO_FONT.replace(0), EMPTY_FONT.replace(0), BRUSH.replace(0)].into_iter().filter(|&f| f != 0) {
+    for f in [STATUS_FONT.replace(0), LIST_ICO_FONT.replace(0), EMPTY_FONT.replace(0), GRID_ICO_FONT.replace(0), GRID_META_FONT.replace(0), BRUSH.replace(0)].into_iter().filter(|&f| f != 0) {
         DeleteObject(f as HGDIOBJ);
     }
     PC_INFO.with_borrow_mut(|m| m.clear());
+    clear_thumb_cache();
     dark_title(h);
-    let old = SetClassLongPtrW(h, GCLP_HBRBACKGROUND, CreateSolidBrush(pal().bg) as isize);
-    DeleteObject(old as HGDIOBJ);
+    apply_explorer_glass(h);
     RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 
@@ -195,8 +305,43 @@ pub fn style_list(list: HWND) {
     }
 }
 
-pub const ROW_H: i32 = 36;
-const HDR_H: i32 = 30;
+pub const ROW_H: i32 = 38;
+const HDR_H: i32 = 38;
+
+const fn argb_col(c: u32, a: u8) -> u32 {
+    ((a as u32) << 24) | ((c & 255) << 16) | (c & 0xFF00) | ((c >> 16) & 255)
+}
+
+unsafe fn create_dib32(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut core::ffi::c_void) {
+    let mut bi: BITMAPINFO = std::mem::zeroed();
+    bi.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        ..std::mem::zeroed()
+    };
+    let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+    let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+    (bmp, bits)
+}
+
+unsafe fn init_gp_surface(bits: *mut core::ffi::c_void, w: i32, h: i32) -> (*mut GpBitmap, *mut GpGraphics) {
+    let mut gp_bmp: *mut GpBitmap = ptr::null_mut();
+    let mut gp_g: *mut GpGraphics = ptr::null_mut();
+    if !bits.is_null() && GdipCreateBitmapFromScan0(w, h, w * 4, 0x000E_200B, bits as *const u8, &mut gp_bmp) == 0 && !gp_bmp.is_null() {
+        if GdipGetImageGraphicsContext(gp_bmp as *mut GpImage, &mut gp_g) == 0 && !gp_g.is_null() {
+            GdipSetSmoothingMode(gp_g, SmoothingModeAntiAlias);
+            GdipSetPixelOffsetMode(gp_g, PixelOffsetModeHalf);
+            GdipSetInterpolationMode(gp_g, InterpolationModeHighQualityBicubic);
+            return (gp_bmp, gp_g);
+        }
+        GdipDisposeImage(gp_bmp as *mut GpImage);
+    }
+    (ptr::null_mut(), ptr::null_mut())
+}
 
 struct BackBuf {
     dc: HDC,
@@ -228,26 +373,117 @@ impl BackBuf {
     }
 }
 
+struct AlphaBuf {
+    dc: HDC,
+    bmp: HBITMAP,
+    bits: *mut core::ffi::c_void,
+    gp_bmp: *mut GpBitmap,
+    gp_g: *mut GpGraphics,
+    w: i32,
+    h: i32,
+}
+
+impl AlphaBuf {
+    const fn new() -> Self {
+        Self { dc: ptr::null_mut(), bmp: ptr::null_mut(), bits: ptr::null_mut(), gp_bmp: ptr::null_mut(), gp_g: ptr::null_mut(), w: 0, h: 0 }
+    }
+    unsafe fn begin(&mut self, wdc: HDC, w: i32, h: i32, clear_px: u32) -> HDC {
+        let (w, h) = (w.max(1), h.max(1));
+        if self.dc.is_null() {
+            self.dc = CreateCompatibleDC(wdc);
+        }
+        if self.bmp.is_null() || self.w != w || self.h != h {
+            if !self.gp_g.is_null() {
+                GdipDeleteGraphics(self.gp_g);
+                self.gp_g = ptr::null_mut();
+            }
+            if !self.gp_bmp.is_null() {
+                GdipDisposeImage(self.gp_bmp as *mut GpImage);
+                self.gp_bmp = ptr::null_mut();
+            }
+            let (nb, new_bits) = create_dib32(wdc, w, h);
+            let prev = SelectObject(self.dc, nb);
+            if !self.bmp.is_null() {
+                DeleteObject(prev);
+            }
+            self.bmp = nb;
+            self.bits = new_bits;
+            self.w = w;
+            self.h = h;
+            let (gb, gg) = init_gp_surface(self.bits, w, h);
+            self.gp_bmp = gb;
+            self.gp_g = gg;
+        } else if !self.gp_g.is_null() {
+            GdipResetClip(self.gp_g);
+        }
+        if !self.bits.is_null() {
+            std::slice::from_raw_parts_mut(self.bits as *mut u32, (w * h) as usize).fill(clear_px);
+            EX_BITS.set((self.bits as *mut u32, w, h));
+        } else {
+            EX_BITS.set((ptr::null_mut(), 0, 0));
+        }
+        EX_G.set(self.gp_g);
+        self.dc
+    }
+}
+
+unsafe fn finish_alpha_frame() {
+    let fg = EX_G.replace(ptr::null_mut());
+    if !fg.is_null() {
+        GdipResetClip(fg);
+    }
+    EX_BITS.set((ptr::null_mut(), 0, 0));
+    GdiFlush();
+}
+
+unsafe fn present_alpha(wdc: HDC, dx: i32, dy: i32, w: i32, h: i32, dc: HDC, _glass: u8) {
+    finish_alpha_frame();
+    BitBlt(wdc, dx, dy, w, h, dc, 0, 0, SRCCOPY);
+}
+
+struct PinnedBmp {
+    _px: Box<[u32]>,
+    w: i32,
+    h: i32,
+    gp: isize,
+}
+
+impl Drop for PinnedBmp {
+    fn drop(&mut self) {
+        if self.gp != 0 {
+            unsafe { GdipDisposeImage(self.gp as *mut GpImage); }
+            self.gp = 0;
+        }
+    }
+}
+
 thread_local! {
     static ROWHOT: Cell<isize> = const { Cell::new(-1) };
     static TRACK_LIST: Cell<bool> = const { Cell::new(false) };
     static TRACK_CHROME: Cell<bool> = const { Cell::new(false) };
+    static CHROME_MENU_DOWN: Cell<i32> = const { Cell::new(NONE) };
     static TRACK_NAV: Cell<bool> = const { Cell::new(false) };
     static FONTS: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
     static PC_SEL: Cell<isize> = const { Cell::new(-1) };
     static PC_SCROLL: Cell<i32> = const { Cell::new(0) };
     static PC_COLLAPSED: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::from(["Folders".to_string()]));
-    static CHROME_BUF: RefCell<BackBuf> = const { RefCell::new(BackBuf::new()) };
-    static NAV_BUF: RefCell<BackBuf> = const { RefCell::new(BackBuf::new()) };
-    static PC_BUF: RefCell<BackBuf> = const { RefCell::new(BackBuf::new()) };
-    static DETAILS_BUF: RefCell<BackBuf> = const { RefCell::new(BackBuf::new()) };
+    static CHROME_BUF: RefCell<AlphaBuf> = const { RefCell::new(AlphaBuf::new()) };
+    static NAV_BUF: RefCell<AlphaBuf> = const { RefCell::new(AlphaBuf::new()) };
+    static PC_BUF: RefCell<AlphaBuf> = const { RefCell::new(AlphaBuf::new()) };
+    static DETAILS_BUF: RefCell<AlphaBuf> = const { RefCell::new(AlphaBuf::new()) };
+    static STATUS_BUF: RefCell<AlphaBuf> = const { RefCell::new(AlphaBuf::new()) };
     static ICON_BUF: RefCell<BackBuf> = const { RefCell::new(BackBuf::new()) };
+    static EX_G: Cell<*mut GpGraphics> = const { Cell::new(ptr::null_mut()) };
+    static EX_BITS: Cell<(*mut u32, i32, i32)> = const { Cell::new((ptr::null_mut(), 0, 0)) };
+    static THUMB_DATA: RefCell<Vec<PinnedBmp>> = const { RefCell::new(Vec::new()) };
+    static HIML_GP_CACHE: RefCell<HashMap<(usize, i32, i32), PinnedBmp>> = RefCell::new(HashMap::new());
     static DETAILS_SEL: RefCell<std::collections::HashSet<usize>> = RefCell::new(std::collections::HashSet::new());
     static DETAILS_FOCUS: Cell<isize> = const { Cell::new(-1) };
     static DETAILS_ANCHOR: Cell<isize> = const { Cell::new(-1) };
     static DETAILS_SCROLL: Cell<i32> = const { Cell::new(0) };
     static DETAILS_HDR_HOT: Cell<i8> = const { Cell::new(-1) };
     static DETAILS_DRAG: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    static DETAILS_PENDING_CLICK: Cell<Option<usize>> = const { Cell::new(None) };
     static DETAILS_SBAR: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     static CHROME_FONTS: Cell<[isize; 3]> = const { Cell::new([0; 3]) };
     static NAV_FONTS: Cell<[isize; 3]> = const { Cell::new([0; 3]) };
@@ -257,6 +493,8 @@ thread_local! {
     static STATUS_FONT: Cell<isize> = const { Cell::new(0) };
     static LIST_ICO_FONT: Cell<isize> = const { Cell::new(0) };
     static EMPTY_FONT: Cell<isize> = const { Cell::new(0) };
+    static GRID_ICO_FONT: Cell<isize> = const { Cell::new(0) };
+    static GRID_META_FONT: Cell<isize> = const { Cell::new(0) };
     static WBUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     static IL_XL: Cell<isize> = const { Cell::new(0) };
     static PC_INFO: RefCell<HashMap<String, (String, Option<(u64, u64)>, i32)>> = RefCell::new(HashMap::new());
@@ -318,10 +556,12 @@ pub unsafe fn start_rename(owner: HWND, list: HWND, idx: usize) {
         Some((r.name.clone(), r.dir, st.thumbs))
     });
     let Some((old_name, is_dir, thumbs)) = info else { return };
-    if !thumbs && !crate::desk() {
-        details_ensure_visible(list, idx);
-    } else {
+    if crate::desk() {
         SendMessageW(list, LVM_ENSUREVISIBLE, idx, 0);
+    } else if thumbs {
+        grid_ensure_visible(list, idx);
+    } else {
+        details_ensure_visible(list, idx);
     }
 
     let mut pt = POINT { x: 0, y: 0 };
@@ -332,14 +572,24 @@ pub unsafe fn start_rename(owner: HWND, list: HWND, idx: usize) {
         GetClientRect(list, &mut cr);
         let cw0 = col_widths(cr.right)[0];
         let rh = sc(ROW_H);
-        let y = sc(HDR_H) + idx as i32 * rh - DETAILS_SCROLL.get();
+        let y = sc(HDR_H) + sc(6) + idx as i32 * rh - DETAILS_SCROLL.get();
         let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
         let (mut iw, mut ih) = (sc(16), sc(16));
         if himl != 0 { ImageList_GetIconSize(himl as _, &mut iw, &mut ih); }
-        let tx = sc(16) + iw + sc(12) - sc(6);
+        let tx = sc(26) + iw + sc(12) - sc(6);
         pt = POINT { x: tx, y: y + sc(4) };
-        box_w = (cw0 - sc(8) - tx).clamp(sc(120), sc(480));
+        box_w = (cw0 - sc(18) - tx).clamp(sc(120), sc(480));
         box_h = (rh - sc(8)).max(sc(24));
+    } else if thumbs && !crate::desk() {
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(list, &mut cr);
+        let r0 = ST.with(|c| c.try_borrow().ok().and_then(|s| grid_layout(cr.right, &s.rows).0.into_iter().find(|&(i, _)| i == idx).map(|(_, r)| r)));
+        if let Some(card) = r0 {
+            let y = card.bottom - sc(46) - DETAILS_SCROLL.get();
+            pt = POINT { x: card.left + sc(6), y };
+            box_w = (card.right - card.left - sc(12)).clamp(sc(110), sc(240));
+            box_h = sc(28);
+        }
     } else {
         let mut ir = RECT { left: LVIR_LABEL as i32, ..std::mem::zeroed() };
         if SendMessageW(list, LVM_GETITEMRECT, idx, &mut ir as *mut _ as isize) != 0 {
@@ -488,17 +738,23 @@ fn drive_label_cap(root: &str) -> (String, Option<(u64, u64)>) {
 }
 
 unsafe fn draw_cap_bar(dc: HDC, bar: RECT, free: u64, total: u64, base_bg: u32, track_mix: f32) {
-    let used = 1.0 - free as f32 / total as f32;
-    fill(dc, bar, mix(base_bg, pal().text, track_mix), sc(4));
+    let used = (1.0 - free as f32 / total as f32).clamp(0.0, 1.0);
+    let g = ex_glass();
+    if g == 0 {
+        fill(dc, bar, mix(base_bg, pal().text, track_mix), sc(4));
+    } else {
+        fill_alpha(dc, bar, mix(base_bg, pal().text, 0.22), sc(4), 120);
+    }
     let fw = ((bar.right - bar.left) as f32 * used) as i32;
-    fill(dc, rc(bar.left, bar.top, bar.left + fw.max(sc(4)), bar.bottom), if used > 0.9 { winrust_common::style::BAD } else { pal().accent }, sc(4));
+    let col = if used > 0.88 { winrust_common::style::BAD } else { pal().accent };
+    fill(dc, rc(bar.left, bar.top, bar.left + fw.max(sc(4)), bar.bottom), col, sc(4));
 }
 
 unsafe fn draw_vthumb(dc: HDC, cr: RECT, tot_h: i32, scroll: i32, max_s: i32, bg: u32, min_h: i32, pad: i32, right_in: i32, w: i32, rad: i32) {
     if max_s <= 0 || cr.bottom <= min_h { return; }
     let th = ((cr.bottom as f32 * cr.bottom as f32 / tot_h.max(1) as f32) as i32).clamp(min_h, cr.bottom - pad * 2);
     let ty = ((cr.bottom - th - pad * 2) as f32 * (scroll as f32 / max_s as f32)) as i32 + pad;
-    fill(dc, rc(cr.right - right_in - w, ty, cr.right - right_in, ty + th), mix(bg, pal().text, 0.28), rad);
+    fill_alpha(dc, rc(cr.right - right_in - w, ty, cr.right - right_in, ty + th), mix(bg, pal().text, 0.42), rad, if ex_glass() == 0 { 255 } else { 150 });
 }
 
 fn pc_sec_key(name: &str) -> String {
@@ -564,8 +820,8 @@ pub unsafe fn desk_draw(lp: LPARAM) -> LRESULT {
             SendMessageW(list, LVM_GETITEMRECT, i, &mut ri as *mut _ as isize);
             SendMessageW(list, LVM_GETITEMRECT, i, &mut rl as *mut _ as isize);
             if sel {
-                let pill = rc(rb.left + sc(2), rb.top + sc(1), rb.right - sc(2), rb.bottom - sc(1));
-                fill_alpha(dc, pill, pal().accent, sc(12), 96);
+                let pill = rc(rb.left + sc(1), rb.top + sc(1), rb.right - sc(1), rb.bottom - sc(1));
+                fill_alpha(dc, pill, 0x00FF_FFFF, sc(12), 38);
             }
             let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0);
             if himl != 0 {
@@ -584,11 +840,13 @@ pub unsafe fn desk_draw(lp: LPARAM) -> LRESULT {
             if n > 0 {
                 SetBkMode(dc, TRANSPARENT as i32);
                 let fmt = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS;
-                let mut rs = rc(rl.left, rl.top + 1, rl.right, rl.bottom + 1);
+                let pad = sc(2);
+                let mut rt = rc(rl.left + pad, rl.top, rl.right - pad, rl.bottom);
+                let mut rs = rc(rt.left, rt.top + 1, rt.right, rt.bottom + 1);
                 SetTextColor(dc, 0x0000_0000);
                 DrawTextW(dc, buf.as_ptr(), n, &mut rs, fmt);
                 SetTextColor(dc, 0x00FF_FFFF);
-                DrawTextW(dc, buf.as_ptr(), n, &mut rl, fmt);
+                DrawTextW(dc, buf.as_ptr(), n, &mut rt, fmt);
             }
             CDRF_SKIPDEFAULT as isize
         }
@@ -599,36 +857,38 @@ pub unsafe fn desk_draw(lp: LPARAM) -> LRESULT {
 
 
 unsafe fn draw_empty_state(dc: HDC, cr: RECT, hdr_b: i32) {
-    SetDCBrushColor(dc, listbg());
-    FillRect(dc, &rc(0, hdr_b, cr.right, cr.bottom), GetStockObject(DC_BRUSH as i32) as HBRUSH);
     let mut ef = EMPTY_FONT.get();
     if ef == 0 {
-        ef = font(40, 400, winrust_common::style::icon_face());
+        ef = font(38, 400, winrust_common::style::icon_face());
         EMPTY_FONT.set(ef);
     }
     if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
     SetBkMode(dc, TRANSPARENT as i32);
-    let mid = cr.bottom / 3;
+    let cx = cr.right / 2;
+    let cy = hdr_b + ((cr.bottom - hdr_b) / 2).max(sc(80));
+    let ico_rc = rc(cx - sc(28), cy - sc(42), cx + sc(28), cy + sc(10));
     let of = SelectObject(dc, ef as HFONT);
-    text(dc, "\u{E8B7}", rc(0, mid - sc(40), cr.right, mid + sc(10)), mix(listbg(), pal().dim, 0.5), DT_CENTER);
+    let is_search = SEARCHING.with_borrow(|s| s.is_some());
+    text(dc, if is_search { "\u{E721}" } else { "\u{E8B7}" }, ico_rc, pal().accent, DT_CENTER);
     SelectObject(dc, FONTS.get().0 as HFONT);
-    let msg = if SEARCHING.with_borrow(|s| s.is_some()) { "Nothing found" } else { "This folder is empty" };
-    text(dc, msg, rc(0, mid + sc(14), cr.right, mid + sc(40)), pal().dim, DT_CENTER);
+    let msg = if is_search { "Nothing found" } else { "This folder is empty" };
+    text(dc, msg, rc((cx - sc(160)).max(sc(20)), cy + sc(16), (cx + sc(160)).min(cr.right - sc(20)), cy + sc(44)), pal().dim, DT_CENTER);
     SelectObject(dc, of);
 }
 
 fn col_widths(w: i32) -> [i32; 4] {
-    let (c1, c2, c3) = if w >= sc(560) {
-        let c1 = (w * 20 / 100).clamp(sc(120), sc(170));
-        let c2 = (w * 17 / 100).clamp(sc(100), sc(150));
-        let c3 = (w * 12 / 100).clamp(sc(72), sc(105));
+    let cw = (w - sc(20)).max(sc(120));
+    let (c1, c2, c3) = if cw >= sc(560) {
+        let c1 = (cw * 20 / 100).clamp(sc(120), sc(170));
+        let c2 = (cw * 16 / 100).clamp(sc(100), sc(148));
+        let c3 = (cw * 12 / 100).clamp(sc(74), sc(106));
         (c1, c2, c3)
     } else {
-        (w * 22 / 100, w * 18 / 100, w * 14 / 100)
+        (cw * 22 / 100, cw * 18 / 100, cw * 14 / 100)
     };
-    let c0 = (w - c1 - c2 - c3).max(sc(80).min(w));
+    let c0 = (cw - c1 - c2 - c3).max(sc(80).min(cw));
     let sum = c0 + c1 + c2 + c3;
-    let c0 = if sum > w { (c0 - (sum - w)).max(0) } else { c0 };
+    let c0 = if sum > cw { (c0 - (sum - cw)).max(0) } else { c0 };
     [c0, c1, c2, c3]
 }
 
@@ -641,9 +901,6 @@ unsafe fn draw_detail_row(dc: HDC, list: HWND, cr: RECT, i: usize, r: RECT) {
         let dir = (row.icon < 0 && !row.hdr).then(|| st.dir.clone());
         Some((dir, row.name.clone(), row.dir, row.time, row.size, row.icon, row.hdr, is_pc, cut))
     });
-    let row_r = rc(0, r.top, cr.right, r.bottom);
-    SetDCBrushColor(dc, listbg());
-    FillRect(dc, &row_r, GetStockObject(DC_BRUSH as i32) as HBRUSH);
     let Some((dir, name, is_dir, time, size, mut icon, hdr, is_this_pc, cut)) = row else { return };
     if let Some(dir) = dir {
         icon = crate::row_icon_fast(&dir, i, &name, is_dir);
@@ -657,49 +914,45 @@ unsafe fn draw_detail_row(dc: HDC, list: HWND, cr: RECT, i: usize, r: RECT) {
             }
         });
     }
+    let glass = ex_glass();
     if hdr {
-        let x0 = r.left;
-        if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
+        if FONTS.get().0 == 0 { FONTS.set((font(14, 600, ui_face()), font(13, 400, ui_face()))); }
         SetBkMode(dc, TRANSPARENT as i32);
         let of = SelectObject(dc, FONTS.get().0 as HFONT);
-        text(dc, &name[1..], rc(x0 + sc(16), r.top + sc(8), cr.right, r.bottom), pal().accent, DT_LEFT);
-        fill(dc, rc(sc(16), r.bottom - 1, cr.right - sc(16), r.bottom), pal().line, 0);
+        let hdr_pill = rc(sc(18), r.top + sc(6), cr.right - sc(22), r.bottom - sc(4));
+        fill_alpha(dc, hdr_pill, mix(listbg(), pal().accent, 0.12), sc(8), if glass == 0 { 255 } else { 125 });
+        text(dc, &name[1..], rc(hdr_pill.left + sc(12), hdr_pill.top, hdr_pill.right - sc(12), hdr_pill.bottom), pal().accent, DT_LEFT);
         SelectObject(dc, of);
         return;
     }
     let sel = DETAILS_SEL.with_borrow(|s| s.contains(&i));
     let hot = ROWHOT.get() == i as isize;
     let focus = GetFocus() == list;
-    let pill = rc(sc(8), r.top + sc(2), cr.right - sc(16), r.bottom - sc(2));
-    let bg = match (sel, focus) {
-        (true, true) => mix(listbg(), pal().accent, if hot { 0.24 } else { 0.18 }),
-        (true, false) => mix(listbg(), pal().text, 0.10),
-        _ if hot => mix(listbg(), pal().text, 0.055),
-        _ => listbg(),
-    };
-    if bg != listbg() { fill(dc, pill, bg, sc(8)); }
-    if sel { fill(dc, rc(pill.left, pill.top + sc(7), pill.left + sc(3), pill.bottom - sc(7)), if focus { pal().accent } else { pal().dim }, sc(4)); }
+    let pill = rc(sc(14), r.top + sc(2), cr.right - sc(20), r.bottom - sc(2));
+    if sel || hot || (i & 1 == 1) {
+        let (bg, a) = match (sel, focus) {
+            (true, true) => (mix(listbg(), pal().accent, if hot { 0.28 } else { 0.20 }), if glass == 0 { 255 } else { 185 }),
+            (true, false) => (mix(listbg(), pal().text, 0.12), if glass == 0 { 255 } else { 155 }),
+            _ if hot => (mix(listbg(), pal().text, 0.08), if glass == 0 { 255 } else { 135 }),
+            _ => (mix(listbg(), pal().text, 0.025), if glass == 0 { 255 } else { 52 }),
+        };
+        fill_alpha(dc, pill, bg, sc(10), a);
+    }
+    if sel {
+        fill(dc, rc(pill.left + sc(2), pill.top + sc(7), pill.left + sc(5), pill.bottom - sc(7)), if focus { pal().accent } else { pal().dim }, sc(4));
+    }
     let cw = col_widths(cr.right);
-    let x = [r.left, r.left + cw[0], r.left + cw[0] + cw[1], r.left + cw[0] + cw[1] + cw[2]];
+    let x0 = sc(12);
+    let x = [x0, x0 + cw[0], x0 + cw[0] + cw[1], x0 + cw[0] + cw[1] + cw[2]];
     let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
-    let (mut iw, mut ih) = (sc(16), sc(16));
+    let (mut iw, mut ih) = (sc(18), sc(18));
     if himl != 0 {
         ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
     }
+    let ix = x[0] + sc(14);
+    let iy = (r.top + r.bottom - ih) / 2;
     if himl != 0 && icon >= 0 {
-        let ix = x[0] + sc(16);
-        let iy = (r.top + r.bottom - ih) / 2;
-        if cut {
-            ICON_BUF.with_borrow_mut(|b| {
-                let sdc = b.get(dc, iw, ih);
-                SetDCBrushColor(sdc, bg);
-                FillRect(sdc, &rc(0, 0, iw, ih), GetStockObject(DC_BRUSH as i32) as HBRUSH);
-                ImageList_Draw(himl as _, icon, sdc, 0, 0, ILD_TRANSPARENT);
-                GdiAlphaBlend(dc, ix, iy, iw, ih, sdc, 0, 0, iw, ih, BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 110, AlphaFormat: 0 });
-            });
-        } else {
-            ImageList_Draw(himl as _, icon, dc, ix, iy, ILD_TRANSPARENT);
-        }
+        draw_himl_alpha(dc, himl as _, icon, ix, iy, iw, ih, cut);
     } else {
         let mut fg = LIST_ICO_FONT.get();
         if fg == 0 {
@@ -709,8 +962,8 @@ unsafe fn draw_detail_row(dc: HDC, list: HWND, cr: RECT, i: usize, r: RECT) {
         let old_f = SelectObject(dc, fg as HFONT);
         SetBkMode(dc, TRANSPARENT as i32);
         let gcol = if is_dir { 0x001E_B7F7 } else { pal().dim };
-        let gcol = if cut { mix(bg, gcol, 0.45) } else { gcol };
-        text(dc, if is_dir { "\u{E8B7}" } else { "\u{E8A5}" }, rc(x[0] + sc(14), r.top, x[0] + sc(14) + iw + sc(4), r.bottom), gcol, DT_CENTER);
+        let gcol = if cut { mix(listbg(), gcol, 0.45) } else { gcol };
+        text(dc, if is_dir { "\u{E8B7}" } else { "\u{E8A5}" }, rc(x[0] + sc(12), r.top, x[0] + sc(12) + iw + sc(4), r.bottom), gcol, DT_CENTER);
         SelectObject(dc, old_f);
     }
     if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
@@ -731,18 +984,24 @@ unsafe fn draw_detail_row(dc: HDC, list: HWND, cr: RECT, i: usize, r: RECT) {
     } else {
         name.clone()
     };
-    text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(8), r.bottom), pal().text, DT_LEFT);
+    text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(8), r.bottom), if cut { mix(listbg(), pal().text, 0.48) } else { pal().text }, DT_LEFT);
     SelectObject(dc, f_det as HFONT);
-    let dim = if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
+    let dim = if sel { mix(pal().dim, pal().text, 0.55) } else { pal().dim };
     if let Some((_, Some((free, total)))) = drive_info {
         let bar = rc(x[1] + sc(10), (r.top + r.bottom) / 2 - sc(4), (x[2] - sc(12)).max(x[1] + sc(50)), (r.top + r.bottom) / 2 + sc(4));
-        draw_cap_bar(dc, bar, free, total, listbg(), 0.14);
+        draw_cap_bar(dc, bar, free, total, listbg(), 0.16);
         text(dc, &format!("{} free of {}", fmt_cap(free), fmt_cap(total)), rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT);
     } else {
         text(dc, &friendly_date(time), rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
-        let kind = if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
-        text(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
-        if !is_dir { text(dc, &size_text(size), rc(x[3], r.top, x[3] + cw[3] - sc(18), r.bottom), dim, DT_RIGHT); }
+        let kind = if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else if is_dir { String::new() } else { type_text(&name, is_dir) };
+        if !hit_of_search {
+            if !kind.is_empty() {
+                text(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT);
+            }
+        } else {
+            text(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
+        }
+        if !is_dir { text(dc, &size_text(size), rc(x[3], r.top, x[3] + cw[3] - sc(24), r.bottom), dim, DT_RIGHT); }
     }
     SelectObject(dc, of);
 }
@@ -754,6 +1013,7 @@ pub fn reset_details(reset_scroll: bool) {
     ROWHOT.set(-1);
     DETAILS_HDR_HOT.set(-1);
     DETAILS_DRAG.set(None);
+    DETAILS_PENDING_CLICK.set(None);
     DETAILS_SBAR.set(None);
     if reset_scroll {
         DETAILS_SCROLL.set(0);
@@ -771,11 +1031,14 @@ pub fn details_first_selected() -> Option<usize> {
 }
 
 pub unsafe fn details_ensure_visible(list: HWND, idx: usize) {
+    if crate::THUMBS.load(Relaxed) {
+        return grid_ensure_visible(list, idx);
+    }
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
-    let hdr_h = sc(HDR_H);
+    let hdr_h = sc(HDR_H) + sc(6);
     let rh = sc(ROW_H);
-    let vis_h = (cr.bottom - hdr_h).max(1);
+    let vis_h = (cr.bottom - hdr_h - sc(10)).max(1);
     let y0 = idx as i32 * rh;
     let y1 = y0 + rh;
     let mut s = DETAILS_SCROLL.get();
@@ -824,19 +1087,22 @@ pub unsafe fn details_set_selected(list: HWND, indices: &[usize], focus: Option<
 }
 
 fn details_max_scroll(list: HWND) -> i32 {
+    if crate::THUMBS.load(Relaxed) {
+        return grid_max_scroll(list);
+    }
     let mut cr: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetClientRect(list, &mut cr) };
     let cnt = ST.with(|c| c.try_borrow().map_or(0, |s| s.rows.len()));
     let tot_h = cnt as i32 * sc(ROW_H);
-    let vis_h = (cr.bottom - sc(HDR_H)).max(0);
+    let vis_h = (cr.bottom - sc(HDR_H) - sc(18)).max(0);
     (tot_h - vis_h).max(0)
 }
 
 fn details_hit(list: HWND, x: i32, y: i32) -> Option<usize> {
     let mut cr: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetClientRect(list, &mut cr) };
-    let hdr_h = sc(HDR_H);
-    if y < hdr_h || x < sc(8) || x >= cr.right - sc(14) { return None; }
+    let hdr_h = sc(HDR_H) + sc(6);
+    if y < hdr_h || y >= cr.bottom - sc(8) || x < sc(12) || x >= cr.right - sc(18) { return None; }
     let idx = ((y - hdr_h + DETAILS_SCROLL.get()) / sc(ROW_H)) as usize;
     ST.with(|c| {
         c.try_borrow().ok().and_then(|s| {
@@ -847,12 +1113,18 @@ fn details_hit(list: HWND, x: i32, y: i32) -> Option<usize> {
 
 fn details_hdr_col(cw: i32, x: i32) -> Option<usize> {
     let w = col_widths(cw);
-    let mut cur = 0;
+    let mut cur = sc(12);
     for (k, &width) in w.iter().enumerate() {
         if x >= cur && x < cur + width { return Some(k); }
         cur += width;
     }
     None
+}
+
+unsafe fn paint_workspace_canvas(dc: HDC, cr: RECT) {
+    let glass = ex_glass();
+    let panel = rc(sc(4), sc(4), cr.right - sc(10), cr.bottom - sc(8));
+    draw_glass_panel(dc, panel, sc(16), listbg(), glass, false);
 }
 
 unsafe fn paint_details(list: HWND) {
@@ -864,12 +1136,16 @@ unsafe fn paint_details(list: HWND) {
         EndPaint(list, &ps);
         return;
     }
-    let dc = DETAILS_BUF.with_borrow_mut(|b| b.get(wdc, cr.right, cr.bottom));
-    SetDCBrushColor(dc, listbg());
-    FillRect(dc, &cr, GetStockObject(DC_BRUSH as i32) as HBRUSH);
+    let glass = ex_glass();
+    let clear_px = if glass == 0 { argb_col(listbg(), 255) } else { 0 };
+    let dc = DETAILS_BUF.with_borrow_mut(|b| b.begin(wdc, cr.right, cr.bottom, clear_px));
+    paint_workspace_canvas(dc, cr);
     SetBkMode(dc, TRANSPARENT as i32);
 
-    let hdr_h = sc(HDR_H);
+    let hdr_r = rc(sc(14), sc(10), cr.right - sc(20), sc(HDR_H) + sc(4));
+    let hdr_b = hdr_r.bottom + sc(2);
+    fill_alpha(dc, hdr_r, mix(listbg(), pal().text, 0.05), sc(10), if glass == 0 { 255 } else { 115 });
+
     let cw = col_widths(cr.right);
     let mut hf = HDR_FONTS.get();
     if hf[0] == 0 {
@@ -881,52 +1157,311 @@ unsafe fn paint_details(list: HWND) {
     let sort_col = SORT_COL.load(Relaxed);
     let sort_asc = SORT_ASC.load(Relaxed);
     let hot_hdr = DETAILS_HDR_HOT.get();
-    let mut hx = 0;
+    let mut hx = sc(12);
     for (k, &title) in titles.iter().enumerate() {
-        let r = rc(hx, 0, hx + cw[k], hdr_h);
+        let r = rc(hx, hdr_r.top + sc(2), hx + cw[k], hdr_r.bottom - sc(2));
         if hot_hdr == k as i8 {
-            fill(dc, rc(r.left + sc(2), sc(2), r.right - sc(2), hdr_h - sc(2)), mix(listbg(), pal().text, 0.05), sc(6));
+            fill_alpha(dc, rc(r.left + sc(3), r.top + sc(2), r.right - sc(3), r.bottom - sc(2)), mix(listbg(), pal().accent, 0.14), sc(7), if glass == 0 { 255 } else { 150 });
         }
         let sorted = sort_col == k;
         SelectObject(dc, if sorted { hf[1] } else { hf[0] } as HFONT);
         let arrow = if !sorted { "" } else if sort_asc { "  \u{2191}" } else { "  \u{2193}" };
         let (align, rpad) = if k == 3 { (DT_RIGHT, sc(18)) } else { (DT_LEFT, sc(12)) };
-        text(dc, &format!("{title}{arrow}"), rc(r.left + sc(10), r.top, r.right - rpad, r.bottom), if sorted { pal().text } else { pal().dim }, align);
+        text(dc, &format!("{title}{arrow}"), rc(r.left + sc(12), r.top, r.right - rpad, r.bottom), if sorted { pal().accent } else { pal().dim }, align);
         hx += cw[k];
     }
-    fill(dc, rc(0, hdr_h - 1, cr.right, hdr_h), pal().line, 0);
     SelectObject(dc, of);
 
     let cnt = ST.with(|c| c.try_borrow().map_or(0, |s| s.rows.len()));
     if cnt == 0 {
-        draw_empty_state(dc, cr, hdr_h);
+        draw_empty_state(dc, cr, hdr_b);
     } else {
         let rh = sc(ROW_H);
         let tot_h = cnt as i32 * rh;
-        let vis_h = (cr.bottom - hdr_h).max(0);
+        let vis_h = (cr.bottom - hdr_b - sc(10)).max(0);
         let max_s = (tot_h - vis_h).max(0);
         let scroll = DETAILS_SCROLL.get().clamp(0, max_s);
         DETAILS_SCROLL.set(scroll);
+        let fg = EX_G.get();
+        if !fg.is_null() {
+            let clip_r = rc(sc(6), hdr_b, cr.right - sc(12), cr.bottom - sc(10));
+            let clip_p = round_path_rect(clip_r, 0.0);
+            if !clip_p.is_null() {
+                GdipSetClipPath(fg, clip_p, CombineModeReplace);
+                GdipDeletePath(clip_p);
+            }
+        }
         let first = (scroll / rh).max(0) as usize;
         for i in first..cnt {
-            let y = hdr_h + i as i32 * rh - scroll;
-            if y >= cr.bottom { break; }
+            let y = hdr_b + i as i32 * rh - scroll;
+            if y >= cr.bottom - sc(10) { break; }
+            if y + rh <= hdr_b { continue; }
             draw_detail_row(dc, list, cr, i, rc(0, y, cr.right, y + rh));
+        }
+        if !EX_G.get().is_null() {
+            GdipResetClip(EX_G.get());
         }
         if max_s > 0 && vis_h > sc(24) {
             let th = ((vis_h as f32 * vis_h as f32 / tot_h.max(1) as f32) as i32).clamp(sc(24), vis_h - sc(8));
-            let ty = hdr_h + sc(4) + ((vis_h - th - sc(8)) as f32 * (scroll as f32 / max_s as f32)) as i32;
-            fill(dc, rc(cr.right - sc(5), ty, cr.right - sc(2), ty + th), mix(listbg(), pal().text, 0.28), sc(3));
+            let ty = hdr_b + sc(4) + ((vis_h - th - sc(8)) as f32 * (scroll as f32 / max_s as f32)) as i32;
+            fill_alpha(dc, rc(cr.right - sc(16), ty, cr.right - sc(13), ty + th), mix(listbg(), pal().text, 0.45), sc(3), if glass == 0 { 255 } else { 155 });
         }
     }
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+    present_alpha(wdc, 0, 0, cr.right, cr.bottom, dc, glass);
     EndPaint(list, &ps);
 }
 
-pub unsafe fn refresh_list(list: HWND) {
-    if !list.is_null() {
-        RedrawWindow(list, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+fn grid_cols_for(cw: i32) -> (i32, i32, i32, i32, i32) {
+    let pad = sc(16);
+    let gap = sc(10);
+    let avail = (cw - pad * 2 - sc(10)).max(sc(140));
+    let cols = (avail / sc(152)).clamp(2, 8);
+    let tw = ((avail - (cols - 1) * gap) / cols).max(sc(104));
+    let th = sc(152);
+    (cols, tw, th, gap, pad)
+}
+
+fn grid_layout(cw: i32, rows: &[Row]) -> (Vec<(usize, RECT)>, i32) {
+    let (cols, tw, th, gap, pad) = grid_cols_for(cw);
+    let mut out = Vec::with_capacity(rows.len());
+    let mut y = sc(14);
+    let mut col = 0;
+    for (i, r) in rows.iter().enumerate() {
+        if r.hdr {
+            if col > 0 {
+                y += th + gap;
+                col = 0;
+            }
+            out.push((i, rc(pad, y, (cw - pad - sc(12)).max(pad + sc(80)), y + sc(30))));
+            y += sc(36);
+        } else {
+            let x = pad + col * (tw + gap);
+            out.push((i, rc(x, y, x + tw, y + th)));
+            col += 1;
+            if col >= cols {
+                col = 0;
+                y += th + gap;
+            }
+        }
     }
+    if col > 0 {
+        y += th + gap;
+    }
+    (out, y + sc(10))
+}
+
+fn grid_max_scroll(list: HWND) -> i32 {
+    let mut cr: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(list, &mut cr) };
+    let tot = ST.with(|c| c.try_borrow().map_or(0, |s| grid_layout(cr.right, &s.rows).1));
+    (tot - (cr.bottom - sc(10)).max(0)).max(0)
+}
+
+unsafe fn grid_ensure_visible(list: HWND, idx: usize) {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    let r0 = ST.with(|c| c.try_borrow().ok().and_then(|s| grid_layout(cr.right, &s.rows).0.into_iter().find(|&(i, _)| i == idx).map(|(_, r)| r)));
+    let Some(r) = r0 else { return };
+    let vis_h = (cr.bottom - sc(16)).max(1);
+    let mut s = DETAILS_SCROLL.get();
+    if r.top - sc(8) < s {
+        s = (r.top - sc(8)).max(0);
+    } else if r.bottom + sc(8) > s + vis_h {
+        s = r.bottom + sc(8) - vis_h;
+    }
+    DETAILS_SCROLL.set(s.clamp(0, grid_max_scroll(list)));
+}
+
+fn grid_hit(list: HWND, x: i32, y: i32) -> Option<usize> {
+    let mut cr: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(list, &mut cr) };
+    if y < sc(6) || y >= cr.bottom - sc(8) || x < sc(6) || x >= cr.right - sc(18) { return None; }
+    let scroll = DETAILS_SCROLL.get();
+    ST.with(|c| {
+        c.try_borrow().ok().and_then(|s| {
+            grid_layout(cr.right, &s.rows).0.into_iter().find(|&(idx, ref r)| {
+                !s.rows[idx].hdr && x >= r.left && x < r.right && y + scroll >= r.top && y + scroll < r.bottom
+            }).map(|(i, _)| i)
+        })
+    })
+}
+
+unsafe fn paint_grid(list: HWND) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let wdc = BeginPaint(list, &mut ps);
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    if cr.right <= 0 || cr.bottom <= 0 {
+        EndPaint(list, &ps);
+        return;
+    }
+    let glass = ex_glass();
+    let clear_px = if glass == 0 { argb_col(listbg(), 255) } else { 0 };
+    let dc = DETAILS_BUF.with_borrow_mut(|b| b.begin(wdc, cr.right, cr.bottom, clear_px));
+    paint_workspace_canvas(dc, cr);
+    SetBkMode(dc, TRANSPARENT as i32);
+
+    if FONTS.get().0 == 0 { FONTS.set((font(14, 600, ui_face()), font(12, 400, ui_face()))); }
+    let (f_name, f_sub) = FONTS.get();
+    let mut gf = GRID_ICO_FONT.get();
+    if gf == 0 {
+        gf = font(11, 600, winrust_common::style::icon_face());
+        GRID_ICO_FONT.set(gf);
+    }
+    let mut mf = GRID_META_FONT.get();
+    if mf == 0 {
+        mf = font(11, 600, ui_face());
+        GRID_META_FONT.set(mf);
+    }
+
+    let snap = ST.with(|c| {
+        c.try_borrow().ok().map(|s| {
+            let is_pc = s.dir == Path::new(crate::THIS_PC_KEY);
+            let mut items = Vec::with_capacity(s.rows.len());
+            for row in &s.rows {
+                let cut = !row.hdr && !is_pc && crate::is_cut_row(&s.dir, &row.name);
+                items.push((row.name.clone(), row.dir, row.size, row.icon, row.thumb, row.hdr, cut));
+            }
+            let layout = grid_layout(cr.right, &s.rows);
+            (s.dir.clone(), items, layout.0, layout.1)
+        })
+    });
+    let of = SelectObject(dc, f_name as HFONT);
+    if let Some((dir, rows, rects, tot_h)) = snap {
+        if rows.is_empty() {
+            draw_empty_state(dc, cr, sc(8));
+        } else {
+            let vis_h = (cr.bottom - sc(14)).max(1);
+            let max_s = (tot_h - vis_h).max(0);
+            let scroll = DETAILS_SCROLL.get().clamp(0, max_s);
+            DETAILS_SCROLL.set(scroll);
+            let hot = ROWHOT.get();
+            let focus = GetFocus() == list;
+            let il_xl = ensure_il_xl();
+            let fg = EX_G.get();
+            if !fg.is_null() {
+                let clip_p = round_path_rect(rc(sc(6), sc(6), cr.right - sc(12), cr.bottom - sc(10)), sc(14) as f32);
+                if !clip_p.is_null() {
+                    GdipSetClipPath(fg, clip_p, CombineModeReplace);
+                    GdipDeletePath(clip_p);
+                }
+            }
+            let mut reqs = Vec::new();
+            let mut icon_updates = Vec::new();
+            for (idx, r0) in rects {
+                let r = rc(r0.left, r0.top - scroll, r0.right, r0.bottom - scroll);
+                if r.bottom < sc(4) || r.top > cr.bottom - sc(8) { continue; }
+                let (ref name, is_dir, size, mut icon, thumb, hdr, cut) = rows[idx];
+                if hdr {
+                    let hp = rc(r.left, r.top + sc(2), r.right, r.bottom - sc(2));
+                    fill_alpha(dc, hp, mix(listbg(), pal().accent, 0.14), sc(8), if glass == 0 { 255 } else { 130 });
+                    SelectObject(dc, f_name as HFONT);
+                    text(dc, &name[1..], rc(hp.left + sc(12), hp.top, hp.right - sc(12), hp.bottom), pal().accent, DT_LEFT);
+                    continue;
+                }
+                if thumb == -2 {
+                    reqs.push((idx, dir.join(name)));
+                }
+                if icon < 0 && thumb < 0 {
+                    icon = crate::row_icon_fast(&dir, idx, name, is_dir);
+                    icon_updates.push((idx, icon));
+                }
+                let sel = DETAILS_SEL.with_borrow(|s| s.contains(&idx));
+                let is_hot = hot == idx as isize;
+                if sel || is_hot {
+                    let (card_col, card_a) = match (sel, focus) {
+                        (true, true) => (mix(listbg(), pal().accent, if is_hot { 0.28 } else { 0.20 }), if glass == 0 { 255 } else { 190 }),
+                        (true, false) => (mix(listbg(), pal().text, 0.14), if glass == 0 { 255 } else { 160 }),
+                        _ => (mix(listbg(), pal().text, 0.09), if glass == 0 { 255 } else { 135 }),
+                    };
+                    fill_alpha(dc, r, card_col, sc(14), card_a);
+                }
+
+                let stage = rc(r.left + sc(10), r.top + sc(10), r.right - sc(10), r.top + sc(94));
+
+                let mut drew_thumb = false;
+                if thumb >= 0 {
+                    drew_thumb = draw_thumb_alpha(thumb, rc(stage.left + sc(4), stage.top + sc(4), stage.right - sc(4), stage.bottom - sc(4)), sc(9), cut);
+                }
+                if !drew_thumb {
+                    let cx = (stage.left + stage.right) / 2;
+                    let cy = (stage.top + stage.bottom) / 2;
+                    let halo = rc(cx - sc(26), cy - sc(26), cx + sc(26), cy + sc(26));
+                    let isz = sc(44);
+                    if il_xl != 0 && icon >= 0 {
+                        draw_himl_alpha(dc, il_xl as _, icon, cx - isz / 2, cy - isz / 2, isz, isz, cut);
+                    } else {
+                        let mut ef = EMPTY_FONT.get();
+                        if ef == 0 {
+                            ef = font(32, 400, winrust_common::style::icon_face());
+                            EMPTY_FONT.set(ef);
+                        }
+                        SelectObject(dc, ef as HFONT);
+                        text(dc, if is_dir { "\u{E8B7}" } else { "\u{E8A5}" }, halo, if is_dir { 0x001E_B7F7 } else { pal().dim }, DT_CENTER);
+                    }
+                }
+
+                let _ = (mf, gf);
+                if sel {
+                    let chk = rc(r.right - sc(28), r.top + sc(14), r.right - sc(12), r.top + sc(30));
+                    fill_alpha(dc, chk, pal().accent, sc(8), 235);
+                    SelectObject(dc, gf as HFONT);
+                    text(dc, "\u{E73E}", chk, rgb(255, 255, 255), DT_CENTER);
+                }
+
+                let lbl_rc = rc(r.left + sc(8), r.top + sc(98), r.right - sc(8), r.bottom - sc(22));
+                SelectObject(dc, f_sub as HFONT);
+                let p_name = Path::new(name).file_name().map_or(name.as_str(), |n| n.to_str().unwrap_or(name.as_str()));
+                text_wrap(dc, p_name, lbl_rc, if cut { mix(listbg(), pal().text, 0.45) } else { pal().text });
+
+                let meta = if is_dir { "Folder".to_string() } else { size_text(size) };
+                SelectObject(dc, mf as HFONT);
+                text(dc, &meta, rc(r.left + sc(8), r.bottom - sc(21), r.right - sc(8), r.bottom - sc(5)), pal().dim, DT_CENTER);
+            }
+            if !EX_G.get().is_null() {
+                GdipResetClip(EX_G.get());
+            }
+            if !reqs.is_empty() || !icon_updates.is_empty() {
+                ST.with(|c| {
+                    if let Ok(mut st) = c.try_borrow_mut() {
+                        for (idx, _) in &reqs {
+                            if let Some(rr) = st.rows.get_mut(*idx) {
+                                if rr.thumb == -2 { rr.thumb = -1; }
+                            }
+                        }
+                        for (idx, ic) in icon_updates {
+                            if let Some(rr) = st.rows.get_mut(idx) {
+                                if rr.icon < 0 { rr.icon = ic; }
+                            }
+                        }
+                    }
+                });
+                for (idx, p) in reqs {
+                    crate::request_thumb(idx, p);
+                }
+            }
+            if max_s > 0 && vis_h > sc(24) {
+                let th = ((vis_h as f32 * vis_h as f32 / tot_h.max(1) as f32) as i32).clamp(sc(24), vis_h - sc(8));
+                let ty = sc(8) + ((vis_h - th - sc(8)) as f32 * (scroll as f32 / max_s as f32)) as i32;
+                fill_alpha(dc, rc(cr.right - sc(16), ty, cr.right - sc(13), ty + th), mix(listbg(), pal().text, 0.45), sc(3), if glass == 0 { 255 } else { 155 });
+            }
+        }
+    }
+    present_alpha(wdc, 0, 0, cr.right, cr.bottom, dc, glass);
+    SelectObject(dc, of);
+    EndPaint(list, &ps);
+}
+
+unsafe fn ensure_il_xl() -> isize {
+    let mut il_xl = IL_XL.get();
+    if il_xl == 0 {
+        il_xl = windows::Win32::UI::Shell::SHGetImageList::<windows::Win32::UI::Controls::IImageList>(windows::Win32::UI::Shell::SHIL_EXTRALARGE as i32)
+            .ok()
+            .map(|l| windows::core::Interface::into_raw(l) as isize)
+            .unwrap_or(0);
+        IL_XL.set(il_xl);
+    }
+    il_xl
 }
 
 pub unsafe fn sync_details_layout(list: HWND, _n: usize, reset_top: bool) {
@@ -939,12 +1474,13 @@ pub unsafe fn sync_details_layout(list: HWND, _n: usize, reset_top: bool) {
 }
 
 fn this_pc_layout(cw: i32, rows: &[Row]) -> (Vec<(RECT, usize, bool)>, i32) {
-    let cols = ((cw - sc(32)) / sc(260)).clamp(1, 4);
+    let avail = (cw - sc(44)).max(sc(180));
+    let cols = (avail / sc(264)).clamp(1, 4);
     let gap = sc(12);
-    let tw = ((cw - sc(32) - (cols - 1) * gap) / cols).max(sc(180));
-    let th = sc(68);
+    let tw = ((avail - (cols - 1) * gap) / cols).max(sc(180));
+    let th = sc(74);
     let mut out = Vec::with_capacity(rows.len());
-    let mut y = sc(10);
+    let mut y = sc(14);
     let mut col = 0;
     let mut in_grid = false;
     let mut hidden = false;
@@ -952,32 +1488,32 @@ fn this_pc_layout(cw: i32, rows: &[Row]) -> (Vec<(RECT, usize, bool)>, i32) {
         for (i, r) in rows.iter().enumerate() {
             if r.hdr {
                 if in_grid && col > 0 {
-                    y += th + sc(8);
+                    y += th + sc(10);
                 }
                 if i > 0 {
-                    y += sc(8);
+                    y += sc(10);
                 }
-                out.push((rc(sc(16), y, (cw - sc(16)).max(sc(100)), y + sc(32)), i, true));
-                y += sc(36);
+                out.push((rc(sc(18), y, (cw - sc(24)).max(sc(100)), y + sc(32)), i, true));
+                y += sc(38);
                 col = 0;
                 in_grid = false;
                 hidden = collapsed.contains(&pc_sec_key(&r.name));
             } else if !hidden {
-                let x = sc(16) + col * (tw + gap);
+                let x = sc(18) + col * (tw + gap);
                 out.push((rc(x, y, x + tw, y + th), i, false));
                 col += 1;
                 if col >= cols {
                     col = 0;
-                    y += th + sc(8);
+                    y += th + sc(10);
                 }
                 in_grid = true;
             }
         }
     });
     if in_grid && col > 0 {
-        y += th + sc(8);
+        y += th + sc(10);
     }
-    (out, y + sc(12))
+    (out, y + sc(14))
 }
 
 fn pc_hit(h: HWND, x: i32, y: i32) -> Option<(usize, bool)> {
@@ -1006,15 +1542,20 @@ unsafe fn paint_this_pc(list: HWND) {
     let wdc = BeginPaint(list, &mut ps);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
-    let dc = PC_BUF.with_borrow_mut(|b| b.get(wdc, cr.right, cr.bottom));
-    SetDCBrushColor(dc, listbg());
-    FillRect(dc, &cr, GetStockObject(DC_BRUSH as i32) as HBRUSH);
+    if cr.right <= 0 || cr.bottom <= 0 {
+        EndPaint(list, &ps);
+        return;
+    }
+    let glass = ex_glass();
+    let clear_px = if glass == 0 { argb_col(listbg(), 255) } else { 0 };
+    let dc = PC_BUF.with_borrow_mut(|b| b.begin(wdc, cr.right, cr.bottom, clear_px));
+    paint_workspace_canvas(dc, cr);
     SetBkMode(dc, TRANSPARENT as i32);
     let mut pf = PC_FONTS.get();
     if pf[0] == 0 {
         pf = [
             font(14, 600, ui_face()),
-            font(13, 400, ui_face()),
+            font(13, 600, ui_face()),
             font(12, 400, ui_face()),
             font(12, 400, winrust_common::style::icon_face()),
         ];
@@ -1024,43 +1565,49 @@ unsafe fn paint_this_pc(list: HWND) {
     let of = SelectObject(dc, f_txt);
     let hot = ROWHOT.get();
     let sel = PC_SEL.get();
-    let mut il_xl = IL_XL.get();
-    if il_xl == 0 {
-        il_xl = windows::Win32::UI::Shell::SHGetImageList::<windows::Win32::UI::Controls::IImageList>(windows::Win32::UI::Shell::SHIL_EXTRALARGE as i32)
-            .ok()
-            .map(|l| windows::core::Interface::into_raw(l) as isize)
-            .unwrap_or(0);
-        IL_XL.set(il_xl);
-    }
-    let isz = sc(44);
+    let il_xl = ensure_il_xl();
+    let isz = sc(40);
     ST.with(|c| {
         let Ok(st) = c.try_borrow() else { return };
         let (items, tot_h) = this_pc_layout(cr.right, &st.rows);
-        let max_s = (tot_h - cr.bottom).max(0);
+        let max_s = (tot_h - (cr.bottom - sc(10)).max(0)).max(0);
         let scroll = PC_SCROLL.get().clamp(0, max_s);
         PC_SCROLL.set(scroll);
+        let fg = EX_G.get();
+        if !fg.is_null() {
+            let clip_p = round_path_rect(rc(sc(6), sc(6), cr.right - sc(12), cr.bottom - sc(10)), sc(14) as f32);
+            if !clip_p.is_null() {
+                GdipSetClipPath(fg, clip_p, CombineModeReplace);
+                GdipDeletePath(clip_p);
+            }
+        }
         for (r0, idx, is_hdr) in items {
             let r = rc(r0.left, r0.top - scroll, r0.right, r0.bottom - scroll);
-            if r.bottom < 0 || r.top > cr.bottom {
+            if r.bottom < sc(4) || r.top > cr.bottom - sc(8) {
                 continue;
             }
             let row = &st.rows[idx];
             if is_hdr {
-                if hot == idx as isize {
-                    fill(dc, r, mix(listbg(), pal().text, 0.05), sc(6));
-                }
+                let hp = rc(r.left, r.top + sc(2), r.right, r.bottom - sc(2));
+                fill_alpha(dc, hp, mix(listbg(), pal().text, if hot == idx as isize { 0.10 } else { 0.05 }), sc(9), if glass == 0 { 255 } else { 125 });
                 let collapsed = PC_COLLAPSED.with_borrow(|c| c.contains(&pc_sec_key(&row.name)));
                 SelectObject(dc, f_ico);
-                text(dc, if collapsed { "\u{E76C}" } else { "\u{E70D}" }, rc(r.left + sc(4), r.top, r.left + sc(22), r.bottom), pal().dim, DT_CENTER);
+                text(dc, if collapsed { "\u{E76C}" } else { "\u{E70D}" }, rc(hp.left + sc(8), hp.top, hp.left + sc(26), hp.bottom), pal().accent, DT_CENTER);
                 SelectObject(dc, f_hdr);
-                text(dc, &row.name[1..], rc(r.left + sc(26), r.top, r.right - sc(8), r.bottom), pal().text, DT_LEFT);
+                text(dc, &row.name[1..], rc(hp.left + sc(28), hp.top, hp.right - sc(8), hp.bottom), pal().text, DT_LEFT);
                 continue;
             }
             let is_hot = hot == idx as isize;
             let is_sel = sel == idx as isize;
-            if is_sel || is_hot {
-                fill(dc, r, if is_sel { mix(listbg(), pal().accent, 0.20) } else { mix(listbg(), pal().text, 0.06) }, sc(8));
-            }
+            let card_col = if is_sel {
+                mix(listbg(), pal().accent, if is_hot { 0.28 } else { 0.20 })
+            } else if is_hot {
+                mix(listbg(), pal().text, 0.10)
+            } else {
+                mix(listbg(), pal().text, 0.045)
+            };
+            let card_a = if glass == 0 { 255 } else if is_sel { 195 } else if is_hot { 150 } else { 112 };
+            fill_alpha(dc, r, card_col, sc(14), card_a);
             let (title, cap, ico_idx) = PC_INFO.with_borrow_mut(|m| {
                 m.entry(row.name.clone()).or_insert_with(|| {
                     let mut fi: SHFILEINFOW = std::mem::zeroed();
@@ -1074,25 +1621,29 @@ unsafe fn paint_this_pc(list: HWND) {
                     }
                 }).clone()
             });
+            let badge = rc(r.left + sc(10), (r.top + r.bottom - sc(50)) / 2, r.left + sc(60), (r.top + r.bottom + sc(50)) / 2);
             if il_xl != 0 && ico_idx >= 0 {
-                ImageList_Draw(il_xl as _, ico_idx, dc, r.left + sc(10), (r.top + r.bottom - isz) / 2, ILD_TRANSPARENT);
+                draw_himl_alpha(dc, il_xl as _, ico_idx, badge.left + sc(5), badge.top + sc(5), isz, isz, false);
             }
-            let tx = r.left + sc(16) + isz;
+            let tx = badge.right + sc(12);
             if let Some((free, total)) = cap {
                 SelectObject(dc, f_txt);
-                text(dc, &title, rc(tx, r.top + sc(6), r.right - sc(10), r.top + sc(24)), pal().text, DT_LEFT);
-                let bar = rc(tx, r.top + sc(28), r.right - sc(14), r.top + sc(38));
+                text(dc, &title, rc(tx, r.top + sc(8), r.right - sc(12), r.top + sc(28)), pal().text, DT_LEFT);
+                let bar = rc(tx, r.top + sc(34), r.right - sc(12), r.top + sc(42));
                 draw_cap_bar(dc, bar, free, total, listbg(), 0.16);
                 SelectObject(dc, f_sub);
-                text(dc, &format!("{} free of {}", fmt_cap(free), fmt_cap(total)), rc(tx, r.top + sc(41), r.right - sc(10), r.bottom - sc(4)), pal().dim, DT_LEFT);
+                text(dc, &format!("{} free of {}", fmt_cap(free), fmt_cap(total)), rc(tx, r.top + sc(46), r.right - sc(12), r.bottom - sc(6)), pal().dim, DT_LEFT);
             } else {
                 SelectObject(dc, f_txt);
-                text(dc, &title, rc(tx, r.top, r.right - sc(10), r.bottom), pal().text, DT_LEFT);
+                text(dc, &title, rc(tx, r.top, r.right - sc(12), r.bottom), pal().text, DT_LEFT);
             }
         }
-        draw_vthumb(dc, cr, tot_h, scroll, max_s, listbg(), sc(24), sc(4), sc(2), sc(3), sc(3));
+        if !EX_G.get().is_null() {
+            GdipResetClip(EX_G.get());
+        }
+        draw_vthumb(dc, rc(0, 0, cr.right, cr.bottom - sc(8)), tot_h, scroll, max_s, listbg(), sc(24), sc(10), sc(13), sc(3), sc(3));
     });
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+    present_alpha(wdc, 0, 0, cr.right, cr.bottom, dc, glass);
     SelectObject(dc, of);
     EndPaint(list, &ps);
 }
@@ -1205,18 +1756,20 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         }
     }
     if m == WM_CONTEXTMENU { return 0; }
-    if !crate::desk() && !crate::THUMBS.load(Relaxed) {
+    if !crate::desk() {
+        let grid_mode = crate::THUMBS.load(Relaxed);
         let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
-        let hdr_h = sc(HDR_H);
+        let hdr_h = if grid_mode { sc(6) } else { sc(HDR_H) + sc(6) };
+        let hit_item = |xx: i32, yy: i32| if grid_mode { grid_hit(h, xx, yy) } else { details_hit(h, xx, yy) };
         match m {
             WM_ERASEBKGND => return 1,
-            WM_PAINT => { paint_details(h); return 0; }
+            WM_PAINT => { if grid_mode { paint_grid(h); } else { paint_details(h); } return 0; }
             WM_MOUSEMOVE => {
                 if let Some((sy, ss)) = DETAILS_SBAR.get() {
                     let mut cr: RECT = std::mem::zeroed();
                     GetClientRect(h, &mut cr);
                     let max_s = details_max_scroll(h);
-                    let vis_h = (cr.bottom - hdr_h).max(1);
+                    let vis_h = (cr.bottom - hdr_h - sc(10)).max(1);
                     let next = (ss + (y - sy) * (max_s + vis_h) / vis_h).clamp(0, max_s);
                     if DETAILS_SCROLL.replace(next) != next {
                         InvalidateRect(h, ptr::null(), 0);
@@ -1226,6 +1779,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                 if let Some((ox, oy)) = DETAILS_DRAG.get() {
                     if (wp & 1) != 0 && ((x - ox).abs() > sc(5) || (y - oy).abs() > sc(5)) {
                         DETAILS_DRAG.set(None);
+                        DETAILS_PENDING_CLICK.set(None);
                         PostMessageW(GetParent(h), WM_UI, 26, 0);
                         return 0;
                     }
@@ -1236,8 +1790,8 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                 }
                 let mut cr: RECT = std::mem::zeroed();
                 GetClientRect(h, &mut cr);
-                let new_hdr = if y >= 0 && y < hdr_h { details_hdr_col(cr.right, x).map_or(-1, |k| k as i8) } else { -1 };
-                let new_row = if y >= hdr_h { details_hit(h, x, y).map_or(-1, |i| i as isize) } else { -1 };
+                let new_hdr = if !grid_mode && y >= sc(10) && y < hdr_h { details_hdr_col(cr.right, x).map_or(-1, |k| k as i8) } else { -1 };
+                let new_row = if y >= hdr_h { hit_item(x, y).map_or(-1, |i| i as isize) } else { -1 };
                 let changed = DETAILS_HDR_HOT.replace(new_hdr) != new_hdr || ROWHOT.replace(new_row) != new_row;
                 if changed {
                     InvalidateRect(h, ptr::null(), 0);
@@ -1255,20 +1809,22 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                 let mut cr: RECT = std::mem::zeroed();
                 GetClientRect(h, &mut cr);
                 let max_s = details_max_scroll(h);
-                if max_s > 0 && x >= cr.right - sc(12) && y >= hdr_h {
+                if max_s > 0 && x >= cr.right - sc(20) && y >= hdr_h {
                     SetCapture(h);
                     DETAILS_SBAR.set(Some((y, DETAILS_SCROLL.get())));
                     return 0;
                 }
-                if y < hdr_h {
-                    if let Some(k) = details_hdr_col(cr.right, x) {
-                        PostMessageW(GetParent(h), WM_UI, 24, k as isize);
+                if !grid_mode && y < hdr_h {
+                    if y >= sc(10) {
+                        if let Some(k) = details_hdr_col(cr.right, x) {
+                            PostMessageW(GetParent(h), WM_UI, 24, k as isize);
+                        }
                     }
                     return 0;
                 }
                 let ctrl = GetKeyState(0x11) < 0;
                 let shift = GetKeyState(0x10) < 0;
-                match details_hit(h, x, y) {
+                match hit_item(x, y) {
                     Some(idx) => {
                         if ctrl {
                             DETAILS_SEL.with_borrow_mut(|s| {
@@ -1276,6 +1832,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                             });
                             DETAILS_FOCUS.set(idx as isize);
                             DETAILS_ANCHOR.set(idx as isize);
+                            DETAILS_PENDING_CLICK.set(None);
                         } else if shift && DETAILS_ANCHOR.get() >= 0 {
                             let a = DETAILS_ANCHOR.get() as usize;
                             let (lo, hi) = (a.min(idx), a.max(idx));
@@ -1288,21 +1845,24 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                                 });
                             });
                             DETAILS_FOCUS.set(idx as isize);
+                            DETAILS_PENDING_CLICK.set(None);
                         } else {
                             let already = DETAILS_SEL.with_borrow(|s| s.contains(&idx));
                             if !already {
                                 DETAILS_SEL.with_borrow_mut(|s| { s.clear(); s.insert(idx); });
+                                DETAILS_ANCHOR.set(idx as isize);
+                                DETAILS_PENDING_CLICK.set(None);
                             } else {
-                                DETAILS_SEL.with_borrow_mut(|s| { s.clear(); s.insert(idx); });
+                                DETAILS_PENDING_CLICK.set(Some(idx));
                             }
                             DETAILS_FOCUS.set(idx as isize);
-                            DETAILS_ANCHOR.set(idx as isize);
                         }
                         DETAILS_DRAG.set(Some((x, y)));
                     }
                     None => {
                         if !ctrl { DETAILS_SEL.with_borrow_mut(|s| s.clear()); }
                         DETAILS_DRAG.set(None);
+                        DETAILS_PENDING_CLICK.set(None);
                     }
                 }
                 InvalidateRect(h, ptr::null(), 0);
@@ -1312,11 +1872,18 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
             WM_LBUTTONUP => {
                 if DETAILS_SBAR.take().is_some() { ReleaseCapture(); }
                 DETAILS_DRAG.set(None);
+                if let Some(idx) = DETAILS_PENDING_CLICK.take() {
+                    DETAILS_SEL.with_borrow_mut(|s| { s.clear(); s.insert(idx); });
+                    DETAILS_FOCUS.set(idx as isize);
+                    DETAILS_ANCHOR.set(idx as isize);
+                    InvalidateRect(h, ptr::null(), 0);
+                    status_dirty(GetParent(h));
+                }
                 return 0;
             }
             WM_LBUTTONDBLCLK => {
                 if y >= hdr_h {
-                    if let Some(idx) = details_hit(h, x, y) {
+                    if let Some(idx) = hit_item(x, y) {
                         PostMessageW(GetParent(h), WM_UI, 25, idx as isize);
                     }
                 }
@@ -1325,7 +1892,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
             WM_RBUTTONDOWN => {
                 SetFocus(h);
                 if y >= hdr_h {
-                    match details_hit(h, x, y) {
+                    match hit_item(x, y) {
                         Some(idx) => {
                             let has = DETAILS_SEL.with_borrow(|s| s.contains(&idx));
                             if !has {
@@ -1349,7 +1916,8 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wp >> 16) as u16) as i16 as i32;
-                let step = (-delta * sc(ROW_H) * 3) / 120;
+                let step_px = if grid_mode { sc(162) } else { sc(ROW_H) * 3 };
+                let step = (-delta * step_px) / 120;
                 let next = (DETAILS_SCROLL.get() + step).clamp(0, details_max_scroll(h));
                 if DETAILS_SCROLL.replace(next) != next {
                     InvalidateRect(h, ptr::null(), 0);
@@ -1371,13 +1939,16 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                 if matches!(vk, 0x21..=0x28) {
                     let mut cr: RECT = std::mem::zeroed();
                     GetClientRect(h, &mut cr);
-                    let page = ((cr.bottom - hdr_h) / sc(ROW_H)).max(1) as isize;
+                    let gcols = if grid_mode { grid_cols_for(cr.right).0 as isize } else { 1 };
+                    let page = if grid_mode { ((cr.bottom - sc(20)) / sc(162)).max(1) as isize * gcols } else { ((cr.bottom - hdr_h) / sc(ROW_H)).max(1) as isize };
                     let cnt = ST.with_borrow(|st| st.rows.len());
                     if cnt == 0 { return 0; }
                     let cur = DETAILS_FOCUS.get();
                     let step = match vk {
-                        0x26 | 0x25 => -1,
-                        0x28 | 0x27 => 1,
+                        0x25 => -1,
+                        0x27 => 1,
+                        0x26 => -gcols,
+                        0x28 => gcols,
                         0x21 => -page,
                         0x22 => page,
                         0x24 => -(cnt as isize),
@@ -1447,54 +2018,53 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
     DefSubclassProc(h, m, wp, lp)
 }
 
-struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, cap_min: RECT, cap_max: RECT, cap_close: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, new_btn: RECT, cmds: Vec<RECT>, sort_btn: RECT, view: RECT, more_btn: RECT }
+struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, glass_btn: RECT, cap_min: RECT, cap_max: RECT, cap_close: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, new_btn: RECT, cmds: Vec<RECT>, sort_btn: RECT, view: RECT, more_btn: RECT }
 
 pub(crate) fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
 fn layout(cw: i32, n: usize) -> Layout {
-    let cap_w = sc(44);
-    let cap_close = rc(cw - cap_w, 0, cw, sc(36));
-    let cap_max = rc(cw - cap_w * 2, 0, cw - cap_w, sc(36));
-    let cap_min = rc(cw - cap_w * 3, 0, cw - cap_w * 2, sc(36));
-    let (ty0, ty1) = (sc(6), sc(38));
-    let tw = ((cw - cap_w * 3 - sc(52)) / n.max(1) as i32 - sc(4)).clamp(sc(96), sc(230));
-    let tabs: Vec<RECT> = (0..n as i32).map(|i| { let l = sc(8) + i * (tw + sc(4)); rc(l, ty0, l + tw, ty1) }).collect();
-    let close = tabs.iter().map(|t| rc(t.right - sc(28), (t.top + t.bottom) / 2 - sc(10), t.right - sc(8), (t.top + t.bottom) / 2 + sc(10))).collect();
-    let px = tabs.last().map_or(sc(8), |t| t.right + sc(4));
-    let plus = rc(px, ty0 + sc(3), px + sc(28), ty1 - sc(3));
+    let cap_w = sc(32);
+    let cap_gap = sc(4);
+    let cap_close = rc(cw - sc(12) - cap_w, sc(8), cw - sc(12), sc(34));
+    let cap_max = rc(cap_close.left - cap_gap - cap_w, sc(8), cap_close.left - cap_gap, sc(34));
+    let cap_min = rc(cap_max.left - cap_gap - cap_w, sc(8), cap_max.left - cap_gap, sc(34));
+    let glass_btn = rc(cap_min.left - sc(8) - cap_w, sc(8), cap_min.left - sc(8), sc(34));
 
-    let (ny0, ny1, bs) = (sc(43), sc(75), sc(32));
-    let nav_btn = |i: i32| rc(sc(10) + i * (bs + sc(2)), ny0, sc(10) + i * (bs + sc(2)) + bs, ny1);
-    let reload = nav_btn(3);
-    let sw = if cw >= sc(820) { sc(220) } else { bs };
-    let search = rc(cw - sc(12) - sw, ny0, cw - sc(12), ny1);
-    let pill = rc(reload.right + sc(10), ny0, search.left - sc(10), ny1);
+    let (ty0, ty1) = (sc(6), sc(36));
+    let tab_x0 = sc(16);
+    let avail_tabs = (glass_btn.left - tab_x0 - sc(38)).max(sc(90));
+    let tw = (avail_tabs / n.max(1) as i32 - sc(5)).clamp(sc(72), sc(200));
+    let tabs: Vec<RECT> = (0..n as i32).map(|i| { let l = tab_x0 + i * (tw + sc(5)); rc(l, ty0, l + tw, ty1) }).collect();
+    let close = tabs.iter().map(|t| rc(t.right - sc(26), (t.top + t.bottom) / 2 - sc(9), t.right - sc(8), (t.top + t.bottom) / 2 + sc(9))).collect();
+    let px = tabs.last().map_or(tab_x0, |t| t.right + sc(5));
+    let plus = rc(px, ty0 + sc(2), px + sc(26), ty1 - sc(2));
 
-    let (cy0, cy1, cbw) = (sc(85), sc(117), sc(34));
-    let wide_cmd = cw >= sc(640);
-    let nw = if wide_cmd { sc(82) } else { cbw };
-    let new_btn = rc(sc(10), cy0, sc(10) + nw, cy1);
-    let cmd_x0 = new_btn.right + sc(12);
-    let sw_btn = if wide_cmd { sc(82) } else { cbw };
-    let vw_btn = if wide_cmd { sc(82) } else { cbw };
-    let more_btn = rc(cw - sc(12) - cbw, cy0, cw - sc(12), cy1);
-    let view = rc(more_btn.left - sc(4) - vw_btn, cy0, more_btn.left - sc(4), cy1);
-    let sort_btn = rc(view.left - sc(4) - sw_btn, cy0, view.left - sc(4), cy1);
-    let cmds: Vec<RECT> = (0..5)
-        .map(|i| {
-            let l = cmd_x0 + i * (cbw + sc(4));
-            rc(l, cy0, l + cbw, cy1)
-        })
-        .filter(|r| r.right + sc(8) <= sort_btn.left)
-        .collect();
+    let (ny0, ny1, bs) = (sc(46), sc(78), sc(28));
+    let nav_btn = |i: i32| rc(sc(16) + i * (bs + sc(2)), ny0 + sc(2), sc(16) + i * (bs + sc(2)) + bs, ny1 - sc(2));
+    let up = nav_btn(2);
+    let nav_right = up.right + sc(4);
 
-    Layout { tabs, close, plus, cap_min, cap_max, cap_close, back: nav_btn(0), fwd: nav_btn(1), up: nav_btn(2), reload, pill, search, new_btn, cmds, sort_btn, view, more_btn }
+    let cbw = sc(30);
+    let wide_cmd = cw >= sc(860);
+    let vw_btn = if wide_cmd { sc(74) } else { cbw };
+    let sw_btn = if wide_cmd { sc(66) } else { cbw };
+    let nw_btn = if cw >= sc(680) { sc(72) } else { cbw };
+    let more_btn = rc(cw - sc(12) - cbw, ny0, cw - sc(12), ny1);
+    let view = rc(more_btn.left - sc(5) - vw_btn, ny0, more_btn.left - sc(5), ny1);
+    let sort_btn = rc(view.left - sc(5) - sw_btn, ny0, view.left - sc(5), ny1);
+    let new_btn = rc(sort_btn.left - sc(6) - nw_btn, ny0, sort_btn.left - sc(6), ny1);
+
+    let search_w = if cw >= sc(980) { sc(144) } else { sc(32) };
+    let search = rc(new_btn.left - sc(6) - search_w, ny0, new_btn.left - sc(6), ny1);
+    let pill = rc(nav_right + sc(8), ny0, (search.left - sc(8)).max(nav_right + sc(60)), ny1);
+
+    Layout { tabs, close, plus, glass_btn, cap_min, cap_max, cap_close, back: nav_btn(0), fwd: nav_btn(1), up, reload: rc(0, 0, 0, 0), pill, search, new_btn, cmds: Vec::new(), sort_btn, view, more_btn }
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
 
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
-    for (k, r) in [(WIN_CLOSE, &l.cap_close), (WIN_MAX, &l.cap_max), (WIN_MIN, &l.cap_min)] {
+    for (k, r) in [(WIN_CLOSE, &l.cap_close), (WIN_MAX, &l.cap_max), (WIN_MIN, &l.cap_min), (GLASS_BTN, &l.glass_btn)] {
         if inside(r, x, y) { return k; }
     }
     for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
@@ -1553,37 +2123,60 @@ unsafe fn cached_gdip_brush(argb: u32) -> *mut windows_sys::Win32::Graphics::Gdi
     })
 }
 
+unsafe fn round_path_rect(r: RECT, rad: f32) -> *mut GpPath {
+    let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    if w <= 0.0 || h <= 0.0 { return ptr::null_mut(); }
+    let mut path: *mut GpPath = ptr::null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path) != 0 || path.is_null() {
+        return ptr::null_mut();
+    }
+    let (x, y) = (r.left as f32, r.top as f32);
+    let d = (rad * 2.0).min(w).min(h).max(0.5);
+    GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+    GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+    GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+    GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+    GdipClosePathFigure(path);
+    path
+}
+
 pub(crate) unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     fill_alpha(dc, r, c, rad, 255);
 }
 
 pub(crate) unsafe fn fill_alpha(dc: HDC, r: RECT, c: u32, rad: i32, alpha: u8) {
     let rad = if winrust_common::style::style().square() { 0 } else { rad };
-    use windows_sys::Win32::Graphics::GdiPlus::*;
     let (wd, ht) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
     if wd <= 0.0 || ht <= 0.0 { return; }
-    if rad <= 0 && alpha == 255 {
+    let fg = EX_G.get();
+    let owned = fg.is_null();
+    if owned && rad <= 0 && alpha == 255 {
         SetDCBrushColor(dc, c);
         FillRect(dc, &r, GetStockObject(DC_BRUSH as i32) as HBRUSH);
         return;
     }
-    let mut g: *mut GpGraphics = ptr::null_mut();
-    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
-        SetDCBrushColor(dc, c);
-        let b = GetStockObject(DC_BRUSH as i32) as HBRUSH;
-        let (ob, op) = (SelectObject(dc, b as HGDIOBJ), SelectObject(dc, GetStockObject(NULL_PEN)));
-        RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, rad, rad);
-        SelectObject(dc, ob);
-        SelectObject(dc, op);
-        return;
-    }
-    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-    let argb = ((alpha as u32) << 24) | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255);
+    let g = if !owned {
+        fg
+    } else {
+        let mut gp: *mut GpGraphics = ptr::null_mut();
+        if GdipCreateFromHDC(dc, &mut gp) != 0 || gp.is_null() {
+            SetDCBrushColor(dc, c);
+            let b = GetStockObject(DC_BRUSH as i32) as HBRUSH;
+            let (ob, op) = (SelectObject(dc, b as HGDIOBJ), SelectObject(dc, GetStockObject(NULL_PEN)));
+            RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, rad, rad);
+            SelectObject(dc, ob);
+            SelectObject(dc, op);
+            return;
+        }
+        GdipSetSmoothingMode(gp, SmoothingModeAntiAlias);
+        GdipSetPixelOffsetMode(gp, PixelOffsetModeHalf);
+        gp
+    };
+    let argb = argb_col(c, alpha);
     let br = cached_gdip_brush(argb);
     if !br.is_null() {
         if rad <= 0 {
-            GdipFillRectangleI(g, br as *mut GpBrush, r.left, r.top, r.right - r.left, r.bottom - r.top);
+            GdipFillRectangle(g, br as *mut GpBrush, r.left as f32, r.top as f32, wd, ht);
         } else {
             thread_local! {
                 static GDIP_PATH: Cell<isize> = const { Cell::new(0) };
@@ -1606,33 +2199,374 @@ pub(crate) unsafe fn fill_alpha(dc: HDC, r: RECT, c: u32, rad: i32, alpha: u8) {
             }
         }
     }
-    GdipDeleteGraphics(g);
+    if owned {
+        GdipDeleteGraphics(g);
+    }
 }
 
-pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
+unsafe fn stroke_round(dc: HDC, r: RECT, c: u32, rad: i32, alpha: u8, width: f32) {
+    let rad = if winrust_common::style::style().square() { 0 } else { rad };
+    let (wd, ht) = ((r.right - r.left) as f32 - width, (r.bottom - r.top) as f32 - width);
+    if wd <= 1.0 || ht <= 1.0 { return; }
+    let fg = EX_G.get();
+    let owned = fg.is_null();
+    let g = if !owned {
+        fg
+    } else {
+        let mut gp: *mut GpGraphics = ptr::null_mut();
+        if GdipCreateFromHDC(dc, &mut gp) != 0 || gp.is_null() { return; }
+        GdipSetSmoothingMode(gp, SmoothingModeAntiAlias);
+        GdipSetPixelOffsetMode(gp, PixelOffsetModeHalf);
+        gp
+    };
+    let mut pen: *mut GpPen = ptr::null_mut();
+    if GdipCreatePen1(argb_col(c, alpha), width, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+        let half = width * 0.5;
+        let mut p2: *mut GpPath = ptr::null_mut();
+        if GdipCreatePath(FillModeAlternate, &mut p2) == 0 && !p2.is_null() {
+            let (x, y) = (r.left as f32 + half, r.top as f32 + half);
+            let d = (rad as f32 - width).min(wd).min(ht).max(1.0);
+            GdipAddPathArc(p2, x, y, d, d, 180.0, 90.0);
+            GdipAddPathArc(p2, x + wd - d, y, d, d, 270.0, 90.0);
+            GdipAddPathArc(p2, x + wd - d, y + ht - d, d, d, 0.0, 90.0);
+            GdipAddPathArc(p2, x, y + ht - d, d, d, 90.0, 90.0);
+            GdipClosePathFigure(p2);
+            GdipDrawPath(g, pen, p2);
+            GdipDeletePath(p2);
+        }
+        GdipDeletePen(pen);
+    }
+    if owned {
+        GdipDeleteGraphics(g);
+    }
+}
+
+unsafe fn draw_glass_panel(dc: HDC, r: RECT, rad: i32, base_col: u32, glass: u8, accented: bool) {
+    let rad = if winrust_common::style::style().square() { 0 } else { rad };
+    let light = winrust_common::style::style().light();
+    let (a_top, a_bot, spec_a, rim_a) = match glass {
+        0 => (255u8, 255u8, 0u8, if light { 200u8 } else { 55u8 }),
+        1 => (96, 82, if light { 40 } else { 18 }, if light { 110 } else { 36 }),
+        2 => (58, 46, if light { 35 } else { 14 }, if light { 95 } else { 32 }),
+        3 => (52, 38, if light { 52 } else { 24 }, if light { 125 } else { 52 }),
+        _ => (94, 62, if light { 110 } else { 48 }, if light { 150 } else { 64 }),
+    };
+    let fg = EX_G.get();
+    if glass == 4 {
+        let tint_c = mix(base_col, rgb(255, 255, 255), if light { 0.14 } else { 0.03 });
+        let tint_a = if light { 165u8 } else { 148u8 };
+        let _ = fg;
+        fill_alpha(dc, r, tint_c, rad, tint_a);
+    } else {
+        fill_alpha(dc, r, base_col, rad, a_top);
+    }
+    let _ = (accented, light, rim_a, a_bot, spec_a);
+}
+
+fn premul_bgra(px: &mut [u32], has_alpha: bool) {
+    if !has_alpha {
+        if px.iter().any(|&p| (p & 0x00FF_FFFF) != 0) {
+            for p in px.iter_mut() { *p |= 0xFF00_0000; }
+        }
+        return;
+    }
+    let straight = px.iter().any(|&p| {
+        let a = p >> 24;
+        ((p >> 16) & 255) > a || ((p >> 8) & 255) > a || (p & 255) > a
+    });
+    if straight {
+        for p in px.iter_mut() {
+            let a = *p >> 24;
+            if a == 0 { *p = 0; }
+            else if a < 255 {
+                let r = (((*p >> 16) & 255) * a + 127) / 255;
+                let g = (((*p >> 8) & 255) * a + 127) / 255;
+                let b = ((*p & 255) * a + 127) / 255;
+                *p = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+}
+
+pub unsafe fn register_thumb_bmp(hbmp: HBITMAP) -> i32 {
+    if hbmp.is_null() { return -1; }
+    let mut bm: BITMAP = std::mem::zeroed();
+    if GetObjectW(hbmp, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+        return -1;
+    }
+    let (w, h) = (bm.bmWidth, bm.bmHeight);
+    let mut bi: BITMAPINFO = std::mem::zeroed();
+    bi.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        ..std::mem::zeroed()
+    };
+    let mut px = vec![0u32; (w * h) as usize].into_boxed_slice();
+    let dc = GetDC(ptr::null_mut());
+    let ok = GetDIBits(dc, hbmp, 0, h as u32, px.as_mut_ptr().cast(), &mut bi, DIB_RGB_COLORS) != 0;
+    ReleaseDC(ptr::null_mut(), dc);
+    if !ok { return -1; }
+    let has_alpha = px.iter().any(|&p| (p >> 24) != 0);
+    premul_bgra(&mut px, has_alpha);
+    let mut gp_bmp: *mut GpBitmap = ptr::null_mut();
+    if GdipCreateBitmapFromScan0(w, h, w * 4, 0x000E_200B, px.as_ptr() as *const u8, &mut gp_bmp) != 0 || gp_bmp.is_null() {
+        return -1;
+    }
+    THUMB_DATA.with_borrow_mut(|v| {
+        v.push(PinnedBmp { _px: px, w, h, gp: gp_bmp as isize });
+        (v.len() - 1) as i32
+    })
+}
+
+pub fn clear_thumb_cache() {
+    THUMB_DATA.with_borrow_mut(|v| v.clear());
+    HIML_GP_CACHE.with_borrow_mut(|m| m.clear());
+}
+
+unsafe fn draw_gp_cut_scaled(fg: *mut GpGraphics, img: *mut GpImage, iw: i32, ih: i32, x: i32, y: i32, w: i32, h: i32, cut: bool, src_px: Option<&[u32]>) {
+    if !cut {
+        GdipDrawImageRectI(fg, img, x, y, w, h);
+        return;
+    }
+    if let Some(spx) = src_px {
+        thread_local! {
+            static CUT_PX: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        }
+        CUT_PX.with_borrow_mut(|buf| {
+            buf.resize(spx.len(), 0);
+            for (d, &p) in buf.iter_mut().zip(spx.iter()) {
+                let (a, r, g, b) = ((p >> 24) & 255, (p >> 16) & 255, (p >> 8) & 255, p & 255);
+                *d = (((a * 45) / 100) << 24) | (((r * 45) / 100) << 16) | (((g * 45) / 100) << 8) | ((b * 45) / 100);
+            }
+            let mut tmp: *mut GpBitmap = ptr::null_mut();
+            if GdipCreateBitmapFromScan0(iw, ih, iw * 4, 0x000E_200B, buf.as_ptr() as *const u8, &mut tmp) == 0 && !tmp.is_null() {
+                GdipDrawImageRectI(fg, tmp as *mut GpImage, x, y, w, h);
+                GdipDisposeImage(tmp as *mut GpImage);
+            }
+        });
+    } else {
+        GdipDrawImageRectI(fg, img, x, y, w, h);
+    }
+}
+
+unsafe fn draw_thumb_alpha(idx: i32, dst: RECT, rad: i32, cut: bool) -> bool {
+    let fg = EX_G.get();
+    if fg.is_null() || idx < 0 { return false; }
+    THUMB_DATA.with_borrow(|v| {
+        let Some(t) = v.get(idx as usize) else { return false };
+        if t.gp == 0 || t.w <= 0 || t.h <= 0 { return false; }
+        let (dw, dh) = ((dst.right - dst.left).max(1) as f32, (dst.bottom - dst.top).max(1) as f32);
+        let scale = (dw / t.w as f32).min(dh / t.h as f32);
+        let (rw, rh) = (((t.w as f32 * scale).round() as i32).max(1), ((t.h as f32 * scale).round() as i32).max(1));
+        let rx = dst.left + (dst.right - dst.left - rw) / 2;
+        let ry = dst.top + (dst.bottom - dst.top - rh) / 2;
+        let clip_r = rc(rx, ry, rx + rw, ry + rh);
+        let p = round_path_rect(clip_r, (rad as f32 * 0.5).max(1.0));
+        if !p.is_null() {
+            GdipSetClipPath(fg, p, CombineModeReplace);
+        }
+        draw_gp_cut_scaled(fg, t.gp as *mut GpImage, t.w, t.h, rx, ry, rw, rh, cut, Some(&t._px));
+        if !p.is_null() {
+            GdipResetClip(fg);
+            GdipDeletePath(p);
+        }
+        true
+    })
+}
+
+unsafe fn draw_himl_alpha(dc: HDC, himl: *mut core::ffi::c_void, idx: i32, x: i32, y: i32, w: i32, h: i32, cut: bool) {
+    let fg = EX_G.get();
+    if fg.is_null() || himl.is_null() || idx < 0 {
+        ImageList_Draw(himl as _, idx, dc, x, y, ILD_TRANSPARENT);
+        return;
+    }
+    let key = (himl as usize, idx, w.max(h));
+    HIML_GP_CACHE.with_borrow_mut(|m| {
+        if !m.contains_key(&key) {
+            let (sz_w, sz_h) = (w.max(1), h.max(1));
+            let mut pb = vec![0u32; (sz_w * sz_h) as usize].into_boxed_slice();
+            let mut got_32 = false;
+            let ic = ImageList_GetIcon(himl as _, idx, ILD_TRANSPARENT);
+            if !ic.is_null() {
+                let mut ii: ICONINFO = std::mem::zeroed();
+                if windows_sys::Win32::UI::WindowsAndMessaging::GetIconInfo(ic, &mut ii) != 0 {
+                    if !ii.hbmColor.is_null() {
+                        let mut bm: BITMAP = std::mem::zeroed();
+                        if GetObjectW(ii.hbmColor, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) != 0 && bm.bmBitsPixel == 32 && bm.bmWidth == sz_w && bm.bmHeight == sz_h {
+                            let mut bi: BITMAPINFO = std::mem::zeroed();
+                            bi.bmiHeader = BITMAPINFOHEADER {
+                                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: sz_w,
+                                biHeight: -sz_h,
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: BI_RGB,
+                                ..std::mem::zeroed()
+                            };
+                            if GetDIBits(dc, ii.hbmColor, 0, sz_h as u32, pb.as_mut_ptr().cast(), &mut bi, DIB_RGB_COLORS) != 0 && pb.iter().any(|&p| (p >> 24) != 0) {
+                                premul_bgra(&mut pb, true);
+                                got_32 = true;
+                            }
+                        }
+                        DeleteObject(ii.hbmColor);
+                    }
+                    if !ii.hbmMask.is_null() { DeleteObject(ii.hbmMask); }
+                }
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(ic);
+            }
+            if !got_32 {
+                let mem = CreateCompatibleDC(dc);
+                let (bmp_b, bits_b) = create_dib32(dc, sz_w, sz_h);
+                let (bmp_w, bits_w) = create_dib32(dc, sz_w, sz_h);
+                if !mem.is_null() && !bmp_b.is_null() && !bmp_w.is_null() && !bits_b.is_null() && !bits_w.is_null() {
+                    let old = SelectObject(mem, bmp_b as HGDIOBJ);
+                    std::slice::from_raw_parts_mut(bits_b as *mut u32, (sz_w * sz_h) as usize).fill(0x0000_0000);
+                    ImageList_Draw(himl as _, idx, mem, 0, 0, ILD_TRANSPARENT);
+                    GdiFlush();
+                    SelectObject(mem, bmp_w as HGDIOBJ);
+                    std::slice::from_raw_parts_mut(bits_w as *mut u32, (sz_w * sz_h) as usize).fill(0x00FF_FFFF);
+                    ImageList_Draw(himl as _, idx, mem, 0, 0, ILD_TRANSPARENT);
+                    GdiFlush();
+                    let bs = std::slice::from_raw_parts(bits_b as *const u32, (sz_w * sz_h) as usize);
+                    let ws = std::slice::from_raw_parts(bits_w as *const u32, (sz_w * sz_h) as usize);
+                    for i in 0..pb.len() {
+                        let (b0, w0) = (bs[i], ws[i]);
+                        let (br, bg_, bb) = ((b0 >> 16) & 255, (b0 >> 8) & 255, b0 & 255);
+                        let (wr, wg, wb) = ((w0 >> 16) & 255, (w0 >> 8) & 255, w0 & 255);
+                        let a = 255i32 - (((wr as i32 - br as i32) + (wg as i32 - bg_ as i32) + (wb as i32 - bb as i32)) / 3).clamp(0, 255);
+                        pb[i] = ((a as u32) << 24) | (br.min(a as u32) << 16) | (bg_.min(a as u32) << 8) | bb.min(a as u32);
+                    }
+                    SelectObject(mem, old);
+                }
+                if !bmp_b.is_null() { DeleteObject(bmp_b as HGDIOBJ); }
+                if !bmp_w.is_null() { DeleteObject(bmp_w as HGDIOBJ); }
+                if !mem.is_null() { DeleteDC(mem); }
+            }
+            let mut gp: *mut GpBitmap = ptr::null_mut();
+            if GdipCreateBitmapFromScan0(sz_w, sz_h, sz_w * 4, 0x000E_200B, pb.as_ptr() as *const u8, &mut gp) == 0 && !gp.is_null() {
+                if m.len() >= 256 { m.clear(); }
+                m.insert(key, PinnedBmp { _px: pb, w: sz_w, h: sz_h, gp: gp as isize });
+            }
+        }
+        if let Some(entry) = m.get(&key) {
+            draw_gp_cut_scaled(fg, entry.gp as *mut GpImage, entry.w, entry.h, x, y, w, h, cut, Some(&entry._px));
+        }
+    });
+}
+
+unsafe fn draw_text_flags(dc: HDC, s: &str, mut r: RECT, c: u32, dt_flags: u32) {
     if s.is_empty() { return; }
+    let (dst_bits, dst_w, dst_h) = EX_BITS.get();
+    if !dst_bits.is_null() {
+        let (rw, rh) = ((r.right - r.left).max(0), (r.bottom - r.top).max(0));
+        if rw == 0 || rh == 0 { return; }
+        thread_local! {
+            static TEXT_BUF: Cell<(HDC, HBITMAP, *mut core::ffi::c_void, i32, i32)> = const { Cell::new((ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0, 0)) };
+        }
+        let (mut mem, mut bmp, mut src_bits, bw, bh) = TEXT_BUF.get();
+        if mem.is_null() { mem = CreateCompatibleDC(dc); }
+        if bmp.is_null() || rw > bw || rh > bh {
+            let nw = rw.max(bw).max(64);
+            let nh = rh.max(bh).max(32);
+            let (nb, nb_bits) = create_dib32(dc, nw, nh);
+            let prev = SelectObject(mem, nb as HGDIOBJ);
+            if !bmp.is_null() { DeleteObject(prev); }
+            bmp = nb;
+            src_bits = nb_bits;
+            TEXT_BUF.set((mem, bmp, src_bits, nw, nh));
+        }
+        let stride = TEXT_BUF.get().3;
+        if !bmp.is_null() && !src_bits.is_null() {
+            let src_mut = std::slice::from_raw_parts_mut(src_bits as *mut u32, (stride * rh) as usize);
+            if rw == stride { src_mut.fill(0); } else {
+                for yy in 0..rh as usize {
+                    let row_off = yy * stride as usize;
+                    src_mut[row_off..row_off + rw as usize].fill(0);
+                }
+            }
+            let f = GetCurrentObject(dc, OBJ_FONT as u32);
+            let of = SelectObject(mem, f);
+            SetBkMode(mem, TRANSPARENT as i32);
+            SetTextColor(mem, 0x00FF_FFFF);
+            let mut lr = RECT { left: 0, top: 0, right: rw, bottom: rh };
+            WBUF.with_borrow_mut(|b| {
+                b.clear();
+                b.extend(s.encode_utf16());
+                DrawTextW(mem, b.as_ptr(), b.len() as i32, &mut lr, dt_flags);
+            });
+            GdiFlush();
+            let (cr, cg, cb) = ((c & 255), ((c >> 8) & 255), ((c >> 16) & 255));
+            let opaque_px = (255u32 << 24) | (cr << 16) | (cg << 8) | cb;
+            let src = std::slice::from_raw_parts(src_bits as *const u32, (stride * rh) as usize);
+            let dst = std::slice::from_raw_parts_mut(dst_bits, (dst_w * dst_h) as usize);
+            for yy in 0..rh {
+                let dy = r.top + yy;
+                if dy < 0 || dy >= dst_h { continue; }
+                let row_src = (yy * stride) as usize;
+                let row_dst = (dy * dst_w) as usize;
+                for xx in 0..rw {
+                    let p = src[row_src + xx as usize];
+                    if p == 0 { continue; }
+                    let dx = r.left + xx;
+                    if dx < 0 || dx >= dst_w { continue; }
+                    let a = (((p & 255) * 29 + ((p >> 8) & 255) * 150 + ((p >> 16) & 255) * 77) >> 8).min(255);
+                    if a == 0 { continue; }
+                    if a == 255 { dst[row_dst + dx as usize] = opaque_px; continue; }
+                    let inv = 255 - a;
+                    let dp = dst[row_dst + dx as usize];
+                    let (da, dr, dg, db) = ((dp >> 24) & 255, (dp >> 16) & 255, (dp >> 8) & 255, dp & 255);
+                    dst[row_dst + dx as usize] = ((a + (da * inv + 127) / 255) << 24)
+                        | (((cr * a + dr * inv + 127) / 255) << 16)
+                        | (((cg * a + dg * inv + 127) / 255) << 8)
+                        | ((cb * a + db * inv + 127) / 255);
+                }
+            }
+            SelectObject(mem, of);
+        }
+        return;
+    }
     SetTextColor(dc, c);
     WBUF.with_borrow_mut(|b| {
         b.clear();
         b.extend(s.encode_utf16());
-        DrawTextW(dc, b.as_ptr(), b.len() as i32, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        DrawTextW(dc, b.as_ptr(), b.len() as i32, &mut r, dt_flags);
     });
+}
+
+pub(crate) unsafe fn text(dc: HDC, s: &str, r: RECT, c: u32, flags: u32) {
+    draw_text_flags(dc, s, r, c, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
+unsafe fn text_wrap(dc: HDC, s: &str, r: RECT, c: u32) {
+    draw_text_flags(dc, s, r, c, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
 unsafe fn glow(dc: HDC, key: i32, r: RECT, base: u32, to: u32, rad: i32, on: bool) {
     let (t, p) = (hv(key, on), press_t(key));
-    if t > 0.01 || p > 0.0 { fill(dc, r, mix(mix(base, to, t), pal().accent, 0.45 * p), rad); }
+    if t > 0.01 || p > 0.0 {
+        let a = if ex_glass() == 0 { 255 } else { (110.0 + 115.0 * t.max(p)).round() as u8 };
+        fill_alpha(dc, r, mix(mix(base, to, t), pal().accent, 0.45 * p), rad, a);
+    }
 }
 
 unsafe fn paint_drop_btn(dc: HDC, key: i32, r: RECT, cb: u32, hot: i32, glyph: &str, glyph_col: u32, label: &str, f_glyph: HFONT, f_txt: HFONT, f_small: HFONT) {
-    glow(dc, key, r, cb, pal().hover, sc(8), hot == key);
-    if r.right - r.left > sc(50) {
+    let glass = ex_glass();
+    if hot == key {
+        glow(dc, key, r, cb, pal().hover, sc(9), true);
+    } else if r.right - r.left > sc(48) {
+        fill_alpha(dc, r, mix(pal().bg, pal().text, 0.055), sc(9), if glass == 0 { 255 } else { 115 });
+    }
+    if r.right - r.left > sc(48) {
         SelectObject(dc, f_glyph);
-        text(dc, glyph, rc(r.left + sc(6), r.top, r.left + sc(28), r.bottom), glyph_col, DT_CENTER);
+        text(dc, glyph, rc(r.left + sc(5), r.top, r.left + sc(25), r.bottom), glyph_col, DT_CENTER);
         SelectObject(dc, f_txt);
-        text(dc, label, rc(r.left + sc(30), r.top, r.right - sc(18), r.bottom), pal().text, DT_LEFT);
+        text(dc, label, rc(r.left + sc(26), r.top, r.right - sc(16), r.bottom), pal().text, DT_LEFT);
         SelectObject(dc, f_small);
-        text(dc, "\u{E70D}", rc(r.right - sc(18), r.top, r.right - sc(4), r.bottom), pal().dim, DT_CENTER);
+        text(dc, "\u{E70D}", rc(r.right - sc(16), r.top, r.right - sc(3), r.bottom), pal().dim, DT_CENTER);
     } else {
         SelectObject(dc, f_glyph);
         text(dc, glyph, r, glyph_col, DT_CENTER);
@@ -1647,16 +2581,14 @@ unsafe fn paint_chrome(hwnd: HWND) {
     let snap = ST.with(|c| c.try_borrow().ok().map(|s| (s.tabs.iter().map(label).collect::<Vec<_>>(), s.active, s.hist.pos > 0, s.hist.pos + 1 < s.hist.v.len(), s.thumbs, s.edit, s.dir.clone())));
     let Some((labels, active, can_back, can_fwd, thumbs, edit, dir)) = snap else { EndPaint(hwnd, &ps); return };
     BUSY.set(false);
-    let dc = CHROME_BUF.with_borrow_mut(|b| b.get(wdc, cr.right, cr.bottom));
-    SetDCBrushColor(dc, pal().bg);
-    FillRect(dc, &cr, GetStockObject(DC_BRUSH as i32) as HBRUSH);
-    winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
-    let tb = toolbar_bg();
-    let cb = cmd_bg();
-    let row2 = rc(0, sc(38), cr.right, sc(80));
-    let row3 = rc(0, sc(80), cr.right, cr.bottom);
-    fill(dc, row2, tb, 0);
-    fill(dc, row3, cb, 0);
+    let glass = ex_glass();
+    let clear_px = if glass == 0 { argb_col(pal().bg, 255) } else { 0 };
+    let dc = CHROME_BUF.with_borrow_mut(|b| b.begin(wdc, cr.right, cr.bottom, clear_px));
+    if glass == 0 {
+        winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+    }
+    let header_card = rc(sc(10), sc(3), cr.right - sc(10), cr.bottom - sc(3));
+    draw_glass_panel(dc, header_card, sc(16), pal().bg, glass, false);
     SetBkMode(dc, TRANSPARENT as i32);
     let l = layout(cr.right, labels.len());
     let hot = HOT.get();
@@ -1668,90 +2600,107 @@ unsafe fn paint_chrome(hwnd: HWND) {
     let [f_txt, f_glyph, f_small] = [cf[0] as HFONT, cf[1] as HFONT, cf[2] as HFONT];
     let of = SelectObject(dc, f_txt);
 
+    let tb = toolbar_bg();
     for (i, t) in l.tabs.iter().enumerate() {
         let on = i == active;
         let (th, ta) = (hv(TAB + i as i32, hot == TAB + i as i32 || hot == CLOSE + i as i32), hv(1000 + i as i32, on));
         let p = press_t(TAB + i as i32);
-        let tab_col = if on { tb } else { mix(mix(pal().bg, pal().hover, th), pal().accent, 0.20 * p) };
+        let tab_col = if on { mix(tb, pal().accent, 0.14) } else { mix(mix(pal().bg, pal().text, 0.06 * th), pal().accent, 0.22 * p) };
         if on || th > 0.01 || p > 0.0 {
-            fill(dc, *t, tab_col, sc(14));
+            let ta_u = if glass == 0 { 255 } else if on { 188 } else { (65.0 + 95.0 * th.max(p)).round() as u8 };
+            fill_alpha(dc, *t, tab_col, sc(11), ta_u);
             if on {
-                fill(dc, rc(t.left, t.bottom - sc(8), t.right, t.bottom), tab_col, 0);
+                fill(dc, rc(t.left + sc(12), t.bottom - sc(3), t.right - sc(12), t.bottom - sc(1)), pal().accent, sc(2));
             }
-        } else if i + 1 != active && i + 1 < l.tabs.len() {
-            fill(dc, rc(t.right + sc(1), t.top + sc(7), t.right + sc(2), t.bottom - sc(7)), mix(pal().bg, pal().text, 0.10), 0);
         }
         SelectObject(dc, f_small);
-        text(dc, "\u{E8B7}", rc(t.left + sc(12), t.top, t.left + sc(28), t.bottom), 0x001E_B7F7, DT_CENTER);
+        text(dc, "\u{E8B7}", rc(t.left + sc(10), t.top, t.left + sc(26), t.bottom), if on { pal().accent } else { 0x001E_B7F7 }, DT_CENTER);
         SelectObject(dc, f_txt);
-        text(dc, &labels[i], rc(t.left + sc(32), t.top, t.right - sc(if labels.len() > 1 { 32 } else { 12 }), t.bottom), mix(pal().dim, pal().text, ta.max(th)), DT_LEFT);
+        text(dc, &labels[i], rc(t.left + sc(29), t.top, t.right - sc(if labels.len() > 1 { 30 } else { 10 }), t.bottom), mix(pal().dim, pal().text, ta.max(th).max(0.35)), DT_LEFT);
         if labels.len() > 1 && (on || th > 0.05) {
             let c = l.close[i];
-            glow(dc, CLOSE + i as i32, c, tab_col, pal().hover, sc(8), hot == CLOSE + i as i32);
+            glow(dc, CLOSE + i as i32, c, tab_col, pal().hover, sc(7), hot == CLOSE + i as i32);
             SelectObject(dc, f_small);
-            text(dc, "\u{E711}", c, mix(pal().dim, pal().text, if hot == CLOSE + i as i32 { 1.0 } else { 0.45 }), DT_CENTER);
+            text(dc, "\u{E711}", c, mix(pal().dim, pal().text, if hot == CLOSE + i as i32 { 1.0 } else { 0.5 }), DT_CENTER);
         }
     }
-    glow(dc, PLUS, l.plus, pal().bg, pal().hover, sc(8), hot == PLUS);
+    fill_alpha(dc, l.plus, mix(pal().bg, pal().text, if hot == PLUS { 0.14 } else { 0.05 }), sc(9), if glass == 0 { 255 } else { 120 });
     SelectObject(dc, f_small);
-    text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
-    let zoomed = IsZoomed(GetParent(hwnd)) != 0;
-    for (k, r, g, red) in [(WIN_MIN, l.cap_min, "\u{E921}", false), (WIN_MAX, l.cap_max, if zoomed { "\u{E923}" } else { "\u{E922}" }, false), (WIN_CLOSE, l.cap_close, "\u{E8BB}", true)] {
-        if red {
-            glow(dc, k, r, pal().bg, 0x0023_11E8, 0, hot == k);
-        } else {
-            glow(dc, k, r, pal().bg, pal().hover, 0, hot == k);
-        }
-        text(dc, g, r, if red && hot == k { 0x00FF_FFFF } else { pal().text }, DT_CENTER);
+    text(dc, "\u{E710}", l.plus, pal().text, DT_CENTER);
+
+    let g_hot = hot == GLASS_BTN;
+    fill_alpha(dc, l.glass_btn, mix(pal().bg, pal().text, if g_hot { 0.16 } else { 0.05 }), sc(9), if glass == 0 { 255 } else { 125 });
+    SelectObject(dc, f_small);
+    text(dc, "\u{E790}", l.glass_btn, pal().accent, DT_CENTER);
+
+    for (k, r, g, red) in [(WIN_MIN, l.cap_min, "\u{E921}", false), (WIN_MAX, l.cap_max, if IsZoomed(GetParent(hwnd)) != 0 { "\u{E923}" } else { "\u{E922}" }, false), (WIN_CLOSE, l.cap_close, "\u{E8BB}", true)] {
+        let on_h = hot == k;
+        fill_alpha(dc, r, if red && on_h { 0x0023_11E8 } else { mix(pal().bg, pal().text, if on_h { 0.16 } else { 0.05 }) }, sc(9), if glass == 0 || (red && on_h) { 255 } else { 125 });
+        SelectObject(dc, f_small);
+        text(dc, g, r, if red && on_h { 0x00FF_FFFF } else { pal().text }, DT_CENTER);
     }
 
     SelectObject(dc, f_glyph);
-    for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", true), (RELOAD, l.reload, "\u{E72C}", true)] {
+    for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", true)] {
         if enabled { glow(dc, k, r, tb, pal().hover, sc(8), hot == k); }
         text(dc, g, r, if enabled { pal().text } else { off() }, DT_CENTER);
     }
 
     let s_hov = hv(SEARCH, hot == SEARCH);
-    fill(dc, l.search, mix(pal().line, pal().accent, s_hov * 0.5), sc(10));
-    fill(dc, rc(l.search.left + 1, l.search.top + 1, l.search.right - 1, l.search.bottom - 1), mix(pill(), pal().hover, s_hov * 0.4), sc(8));
+    fill_alpha(dc, l.search, mix(pill(), pal().hover, s_hov * 0.5), sc(12), if glass == 0 { 255 } else { 130 });
     if l.search.right - l.search.left > sc(80) {
         SelectObject(dc, f_txt);
         let cur_name = label(&dir);
         let stxt = format!("Search {}", cur_name);
-        text(dc, &stxt, rc(l.search.left + sc(12), l.search.top, l.search.right - sc(32), l.search.bottom), pal().dim, DT_LEFT);
-        SelectObject(dc, f_glyph);
-        text(dc, "\u{E721}", rc(l.search.right - sc(32), l.search.top, l.search.right - sc(4), l.search.bottom), pal().dim, DT_CENTER);
+        text(dc, &stxt, rc(l.search.left + sc(12), l.search.top, l.search.right - sc(28), l.search.bottom), pal().dim, DT_LEFT);
+        SelectObject(dc, f_small);
+        text(dc, "\u{E721}", rc(l.search.right - sc(28), l.search.top, l.search.right - sc(4), l.search.bottom), pal().accent, DT_CENTER);
     } else {
         SelectObject(dc, f_glyph);
         text(dc, "\u{E721}", l.search, pal().text, DT_CENTER);
     }
 
-    fill(dc, rc(0, sc(80), cr.right, sc(81)), mix(pal().bg, pal().text, 0.06), 0);
-    paint_drop_btn(dc, NEW_BTN, l.new_btn, cb, hot, "\u{E710}", pal().accent, "New", f_glyph, f_txt, f_small);
-    fill(dc, rc(l.new_btn.right + sc(5), l.new_btn.top + sc(6), l.new_btn.right + sc(6), l.new_btn.bottom - sc(6)), mix(pal().bg, pal().text, 0.10), 0);
-    SelectObject(dc, f_glyph);
-    for (i, r) in l.cmds.iter().enumerate() {
-        glow(dc, CMD + i as i32, *r, cb, pal().hover, sc(8), hot == CMD + i as i32);
-        text(dc, CMD_GLYPHS[i], *r, pal().text, DT_CENTER);
+    fill_alpha(dc, l.new_btn, mix(pal().bg, pal().accent, if hot == NEW_BTN { 0.30 } else { 0.18 }), sc(11), if glass == 0 { 255 } else { 175 });
+    if l.new_btn.right - l.new_btn.left > sc(48) {
+        SelectObject(dc, f_small);
+        text(dc, "\u{E710}", rc(l.new_btn.left + sc(6), l.new_btn.top, l.new_btn.left + sc(22), l.new_btn.bottom), pal().accent, DT_CENTER);
+        SelectObject(dc, f_txt);
+        text(dc, "New", rc(l.new_btn.left + sc(22), l.new_btn.top, l.new_btn.right - sc(16), l.new_btn.bottom), pal().text, DT_LEFT);
+        SelectObject(dc, f_small);
+        text(dc, "\u{E70D}", rc(l.new_btn.right - sc(16), l.new_btn.top, l.new_btn.right - sc(3), l.new_btn.bottom), pal().dim, DT_CENTER);
+    } else {
+        SelectObject(dc, f_small);
+        text(dc, "\u{E710}", l.new_btn, pal().accent, DT_CENTER);
     }
-    paint_drop_btn(dc, SORT_BTN, l.sort_btn, cb, hot, "\u{E8CB}", pal().text, "Sort", f_glyph, f_txt, f_small);
-    paint_drop_btn(dc, VIEW, l.view, cb, hot, if thumbs { "\u{E8FD}" } else { "\u{E80A}" }, pal().text, "View", f_glyph, f_txt, f_small);
-    glow(dc, MORE_BTN, l.more_btn, cb, pal().hover, sc(8), hot == MORE_BTN);
+
+    let cb = cmd_bg();
+    if !l.cmds.is_empty() {
+        SelectObject(dc, f_small);
+        for (i, r) in l.cmds.iter().enumerate() {
+            glow(dc, CMD + i as i32, *r, cb, pal().hover, sc(8), hot == CMD + i as i32);
+            text(dc, CMD_GLYPHS[i], *r, if i == 4 && hot == CMD + i as i32 { winrust_common::style::BAD } else { pal().text }, DT_CENTER);
+        }
+    }
+    paint_drop_btn(dc, SORT_BTN, l.sort_btn, cb, hot, "\u{E8CB}", pal().text, "Sort", f_small, f_txt, f_small);
+    paint_drop_btn(dc, VIEW, l.view, cb, hot, if thumbs { "\u{E8FD}" } else { "\u{E80A}" }, pal().accent, if thumbs { "Grid" } else { "List" }, f_small, f_txt, f_small);
+    fill_alpha(dc, l.more_btn, mix(pal().bg, pal().text, if hot == MORE_BTN { 0.14 } else { 0.055 }), sc(10), if glass == 0 { 255 } else { 120 });
     SelectObject(dc, f_glyph);
     text(dc, "\u{E712}", l.more_btn, pal().text, DT_CENTER);
 
     let focused = !edit.is_null() && GetFocus() == edit;
     let f = hv(2000, focused);
-    fill(dc, l.pill, mix(pal().line, pal().accent, f), sc(10));
-    fill(dc, rc(l.pill.left + 1, l.pill.top + 1, l.pill.right - 1, l.pill.bottom - 1), pill(), sc(8));
+    fill_alpha(dc, l.pill, pill(), sc(12), if glass == 0 || focused { 255 } else { 145 });
+    if focused {
+        stroke_round(dc, l.pill, pal().accent, sc(12), 215, 1.3);
+    }
     SelectObject(dc, f_glyph);
     let searching = SEARCHING.with_borrow(|s| s.clone());
-    text(dc, if searching.is_some() { "\u{E721}" } else { "\u{E838}" }, rc(l.pill.left + sc(10), l.pill.top, l.pill.left + sc(38), l.pill.bottom), mix(pal().dim, pal().accent, f), DT_CENTER);
+    text(dc, if searching.is_some() { "\u{E721}" } else { "\u{E838}" }, rc(l.pill.left + sc(10), l.pill.top, l.pill.left + sc(36), l.pill.bottom), mix(pal().accent, pal().text, f * 0.4), DT_CENTER);
     CRUMBS.with_borrow_mut(|crumbs| {
         crumbs.clear();
         if !focused {
-            let (x0, x1) = (l.pill.left + sc(40), l.pill.right - sc(12));
-            let (t, b) = (l.pill.top + sc(5), l.pill.bottom - sc(5));
+            let (x0, x1) = (l.pill.left + sc(38), l.pill.right - sc(10));
+            let (t, b) = (l.pill.top + sc(4), l.pill.bottom - sc(4));
             if let Some(q) = &searching {
                 SelectObject(dc, f_txt);
                 text(dc, &format!("Results for \u{201C}{q}\u{201D}"), rc(x0 + sc(6), l.pill.top, x1, l.pill.bottom), pal().accent, DT_LEFT);
@@ -1772,9 +2721,9 @@ unsafe fn paint_chrome(hwnd: HWND) {
                             b.extend(s.encode_utf16());
                             DrawTextW(dc, b.as_ptr(), b.len() as i32, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
                         });
-                        r.right + sc(16)
+                        r.right + sc(14)
                     };
-                    let chev = sc(18);
+                    let chev = sc(16);
                     SelectObject(dc, f_txt);
                     let ws: Vec<i32> = parts.iter().map(|p| width(&p.0)).collect();
                     let mut first = 0;
@@ -1786,12 +2735,15 @@ unsafe fn paint_chrome(hwnd: HWND) {
                     let last = shown.len().saturating_sub(1);
                     for (i, (label, path, wd)) in shown.into_iter().enumerate() {
                         let r = rc(x, t, (x + wd).min(x1), b);
-                        glow(dc, CRUMB + i as i32, r, pill(), pal().hover, sc(8), hot == CRUMB + i as i32);
+                        let is_last = i == last;
+                        if is_last || hot == CRUMB + i as i32 {
+                            fill_alpha(dc, r, mix(pill(), if is_last { pal().accent } else { pal().text }, if is_last { 0.16 } else { 0.10 }), sc(8), if glass == 0 { 255 } else { 150 });
+                        }
                         SelectObject(dc, f_txt);
-                        text(dc, label, r, if i == last { pal().text } else { mix(pal().dim, pal().text, if hot == CRUMB + i as i32 { 1.0 } else { 0.35 }) }, DT_CENTER);
+                        text(dc, label, r, if is_last { pal().text } else { mix(pal().dim, pal().text, if hot == CRUMB + i as i32 { 1.0 } else { 0.45 }) }, DT_CENTER);
                         crumbs.push((r, path.clone()));
                         x = r.right;
-                        if i < last {
+                        if !is_last {
                             SelectObject(dc, f_small);
                             text(dc, "\u{E76C}", rc(x, t, x + chev, b), mix(pal().dim, pill(), 0.3), DT_CENTER);
                             x += chev;
@@ -1802,8 +2754,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
         }
     });
 
-    fill(dc, rc(0, cr.bottom - 1, cr.right, cr.bottom), pal().line, 0);
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+    present_alpha(wdc, 0, 0, cr.right, cr.bottom, dc, glass);
     SelectObject(dc, of);
     if BUSY.get() { SetTimer(hwnd, 4, 16, None); } else { KillTimer(hwnd, 4); }
     EndPaint(hwnd, &ps);
@@ -1817,15 +2768,11 @@ pub unsafe fn paint_status(h: HWND) {
     let sh = sc(STATUS_H).max(1);
     let strip_y = (cr.bottom - sh).max(0);
     let cw = cr.right.max(1);
-    thread_local! {
-        static STATUS_BUF: RefCell<BackBuf> = const { RefCell::new(BackBuf::new()) };
-    }
-    let dc = STATUS_BUF.with_borrow_mut(|b| b.get(wdc, cw, sh));
-    let local_rc = rc(0, 0, cw, sh);
-    SetDCBrushColor(dc, pal().bg);
-    FillRect(dc, &local_rc, GetStockObject(DC_BRUSH as i32) as HBRUSH);
-    winrust_common::style::backdrop(dc, local_rc, sc(100) as f32 / 100.0);
-    fill(dc, rc(0, 0, cw, 1), pal().line, 0);
+    let glass = ex_glass();
+    let clear_px = if glass == 0 { argb_col(pal().bg, 255) } else { 0 };
+    let dc = STATUS_BUF.with_borrow_mut(|b| b.begin(wdc, cw, sh, clear_px));
+    let dock = rc(sc(10), sc(2), cw - sc(10), sh - sc(6));
+    draw_glass_panel(dc, dock, sc(12), pal().bg, glass, false);
     let snap = ST.with(|c| {
         c.try_borrow().ok().map(|s| {
             let (mut n, mut bytes) = (0usize, 0u64);
@@ -1834,7 +2781,7 @@ pub unsafe fn paint_status(h: HWND) {
                     n = 1;
                     if !r.dir { bytes += r.size; }
                 }
-            } else if !crate::desk() && !s.thumbs {
+            } else if !crate::desk() {
                 DETAILS_SEL.with_borrow(|sel| {
                     for &i in sel {
                         if let Some(r) = s.rows.get(i).filter(|r| !r.hdr) {
@@ -1857,7 +2804,8 @@ pub unsafe fn paint_status(h: HWND) {
         })
     });
     if let Some((n, sel, bytes)) = snap {
-        if let Some(pct) = crate::jobs::progress_pct() {
+        let pct_opt = crate::jobs::progress_pct();
+        if let Some(pct) = pct_opt {
             SetPropW(h, w("WinRustProgress").as_ptr(), (pct as usize + 1) as HANDLE);
         } else {
             RemovePropW(h, w("WinRustProgress").as_ptr());
@@ -1869,13 +2817,8 @@ pub unsafe fn paint_status(h: HWND) {
             (s, b) => format!("{}  \u{00B7}  {}  \u{00B7}  {}", items_text(n), selected(s), size_text(b)),
         };
         let left = crate::jobs::status_text().unwrap_or(left);
-        let by = [
-            "Name",
-            "Date",
-            "Type",
-            "Size",
-        ][SORT_COL.load(Relaxed).min(3)];
-        let right = format!("{by} {}", if SORT_ASC.load(Relaxed) { "\u{2191}" } else { "\u{2193}" });
+        let by = ["Name", "Date", "Type", "Size"][SORT_COL.load(Relaxed).min(3)];
+        let sort_lbl = format!("{by} {}", if SORT_ASC.load(Relaxed) { "\u{2191}" } else { "\u{2193}" });
         let mut sf = STATUS_FONT.get();
         if sf == 0 {
             sf = font(12, 400, ui_face());
@@ -1883,11 +2826,28 @@ pub unsafe fn paint_status(h: HWND) {
         }
         let of = SelectObject(dc, sf as HFONT);
         SetBkMode(dc, TRANSPARENT as i32);
-        text(dc, &left, rc(sc(14), 0, cw / 2, sh), pal().dim, DT_LEFT);
-        text(dc, &right, rc(cw / 2, 0, cw - sc(14), sh), pal().dim, DT_RIGHT);
+        let mut calc_r = rc(0, 0, 0, 0);
+        WBUF.with_borrow_mut(|b| {
+            b.clear();
+            b.extend(left.encode_utf16());
+            DrawTextW(dc, b.as_ptr(), b.len() as i32, &mut calc_r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        });
+        let pill_w = (calc_r.right + sc(18)).clamp(sc(64), (cw - sc(130)).max(sc(80)));
+        let lpill = rc(dock.left + sc(8), dock.top + sc(4), dock.left + sc(8) + pill_w, dock.bottom - sc(4));
+        if sel > 0 || pct_opt.is_some() {
+            fill_alpha(dc, lpill, mix(pal().bg, pal().accent, 0.14), sc(7), if glass == 0 { 255 } else { 150 });
+        }
+        if let Some(pct) = pct_opt {
+            let pw = ((lpill.right - lpill.left) as u32 * (pct.min(100) as u32) / 100) as i32;
+            fill_alpha(dc, rc(lpill.left, lpill.top, lpill.left + pw.max(sc(4)), lpill.bottom), pal().accent, sc(7), 90);
+        }
+        text(dc, &left, rc(lpill.left + sc(8), dock.top, lpill.right - sc(4), dock.bottom), if sel > 0 { pal().text } else { pal().dim }, DT_LEFT);
+
+        let r_sort = rc(dock.right - sc(78), dock.top + sc(4), dock.right - sc(8), dock.bottom - sc(4));
+        text(dc, &sort_lbl, r_sort, pal().dim, DT_CENTER);
         SelectObject(dc, of);
     }
-    BitBlt(wdc, 0, strip_y, cw, sh, dc, 0, 0, SRCCOPY);
+    present_alpha(wdc, 0, strip_y, cw, sh, dc, glass);
     EndPaint(h, &ps);
 }
 
@@ -1963,12 +2923,38 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             PRESS.set((k, now()));
             InvalidateRect(h, ptr::null(), 0);
+            if m == WM_LBUTTONDOWN && matches!(k, GLASS_BTN | NEW_BTN | SORT_BTN | VIEW | MORE_BTN) {
+                CHROME_MENU_DOWN.set(k);
+                SetCapture(h);
+                return 0;
+            }
             let (act, idx) = match k {
-                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), PLUS => (3, 0), NEW_BTN => (16, 0), SORT_BTN => (17, 0), MORE_BTN => (18, 0),
+                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), PLUS => (3, 0), NEW_BTN => (16, 0), SORT_BTN => (17, 0), MORE_BTN => (18, 0), GLASS_BTN => (19, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),
                 k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize),
             };
             PostMessageW(GetParent(h), WM_UI, act, idx);
+        }
+        WM_LBUTTONUP => {
+            let down = CHROME_MENU_DOWN.replace(NONE);
+            if down != NONE {
+                ReleaseCapture();
+                let l = layout_now();
+                let k = hit(&l, x, y);
+                if k == down {
+                    let act = match k {
+                        VIEW => Some(8),
+                        NEW_BTN => Some(16),
+                        SORT_BTN => Some(17),
+                        MORE_BTN => Some(18),
+                        GLASS_BTN => Some(19),
+                        _ => None,
+                    };
+                    if let Some(a) = act {
+                        PostMessageW(GetParent(h), WM_UI, a, 0);
+                    }
+                }
+            }
         }
         WM_COMMAND if (wp >> 16) == 0x0100 || (wp >> 16) == 0x0200 => {
             ShowWindow(lp as HWND, if (wp >> 16) == 0x0100 { SW_SHOW } else { SW_HIDE });
@@ -2409,9 +3395,9 @@ pub unsafe fn popup_menu_at(owner: HWND, items: &[MenuItem], pos: Option<(i32, i
     st.picked
 }
 
-pub const NAV_W: i32 = 232;
+pub const NAV_W: i32 = 228;
 const NAV_ROW: i32 = 34;
-const NAV_HEAD: i32 = 32;
+const NAV_HEAD: i32 = 30;
 
 struct NavItem { title: String, path: PathBuf, glyph: &'static str }
 
@@ -2429,13 +3415,13 @@ thread_local! {
 pub fn nav_hwnd() -> HWND { NAVWND.get() as HWND }
 
 fn nav_total_h() -> i32 {
-    sc(16) + NAV.with_borrow(|n| n.iter().map(nav_h).sum::<i32>())
+    sc(24) + NAV.with_borrow(|n| n.iter().map(nav_h).sum::<i32>())
 }
 
 unsafe fn nav_max_scroll(h: HWND) -> i32 {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
-    (nav_total_h() - cr.bottom).max(0)
+    (nav_total_h() - (cr.bottom - sc(8)).max(0)).max(0)
 }
 
 fn fmt_cap(b: u64) -> String {
@@ -2534,7 +3520,7 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
 }
 
 fn nav_hit(y: i32) -> Option<usize> {
-    let mut top = sc(8) - NAVSCROLL.get();
+    let mut top = sc(12) - NAVSCROLL.get();
     NAV.with_borrow(|n| {
         for (i, it) in n.iter().enumerate() {
             let hgt = nav_h(it);
@@ -2551,47 +3537,70 @@ unsafe fn paint_nav(hwnd: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
     BUSY.set(false);
-    let dc = NAV_BUF.with_borrow_mut(|b| b.get(wdc, cr.right, cr.bottom));
-    SetDCBrushColor(dc, pal().bg);
-    FillRect(dc, &cr, GetStockObject(DC_BRUSH as i32) as HBRUSH);
-    winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+    let glass = ex_glass();
+    let clear_px = if glass == 0 { argb_col(pal().bg, 255) } else { 0 };
+    let dc = NAV_BUF.with_borrow_mut(|b| b.begin(wdc, cr.right, cr.bottom, clear_px));
+    if glass == 0 {
+        winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+    }
+    let card_r = rc(sc(10), sc(4), cr.right - sc(6), cr.bottom - sc(8));
+    draw_glass_panel(dc, card_r, sc(16), pal().bg, glass, false);
     SetBkMode(dc, TRANSPARENT as i32);
     let mut nf = NAV_FONTS.get();
     if nf[0] == 0 {
-        nf = [font(13, 400, ui_face()), font(12, 600, ui_face()), font(16, 400, winrust_common::style::icon_face())];
+        nf = [font(13, 400, ui_face()), font(11, 600, ui_face()), font(14, 400, winrust_common::style::icon_face())];
         NAV_FONTS.set(nf);
     }
     let [f_txt, f_head, f_glyph] = [nf[0] as HFONT, nf[1] as HFONT, nf[2] as HFONT];
     let of = SelectObject(dc, f_txt);
     let cur = ST.with(|c| c.try_borrow().ok().map(|s| s.dir.to_string_lossy().to_lowercase())).unwrap_or_default();
     let hot = NAVHOT.get();
-    let max_s = (nav_total_h() - cr.bottom).max(0);
+    let max_s = nav_max_scroll(hwnd);
     let scroll = NAVSCROLL.get().clamp(0, max_s);
     NAVSCROLL.set(scroll);
+    let fg = EX_G.get();
+    if !fg.is_null() {
+        let clip_p = round_path_rect(rc(card_r.left + sc(2), card_r.top + sc(4), card_r.right - sc(2), card_r.bottom - sc(4)), sc(14) as f32);
+        if !clip_p.is_null() {
+            GdipSetClipPath(fg, clip_p, CombineModeReplace);
+            GdipDeletePath(clip_p);
+        }
+    }
     NAV.with_borrow(|n| {
         let here = if cur == crate::THIS_PC_KEY.to_lowercase() {
             n.iter().position(|it| it.path == Path::new(crate::THIS_PC_KEY))
         } else {
             n.iter().enumerate().filter(|(_, it)| !it.path.as_os_str().is_empty() && it.path != Path::new(crate::THIS_PC_KEY) && cur.starts_with(&it.path.to_string_lossy().to_lowercase())).max_by_key(|(_, it)| it.path.as_os_str().len()).map(|(i, _)| i)
         };
-        let mut y = sc(8) - scroll;
+        let mut y = sc(12) - scroll;
         for (i, it) in n.iter().enumerate() {
-            if it.path.as_os_str().is_empty() {
-                if i > 0 {
-                    fill(dc, rc(sc(14), y + sc(6), cr.right - sc(14), y + sc(7)), mix(pal().bg, pal().text, 0.08), 0);
-                }
-                SelectObject(dc, f_head);
-                text(dc, &it.title, rc(sc(16), y + sc(8), cr.right - sc(8), y + sc(NAV_HEAD)), pal().dim, DT_LEFT);
-                y += sc(NAV_HEAD);
+            let hgt = nav_h(it);
+            if y + hgt < card_r.top || y > card_r.bottom {
+                y += hgt;
                 continue;
             }
-            let hgt = nav_h(it);
-            let r = rc(sc(8), y + sc(1), cr.right - sc(8), y + hgt - sc(1));
+            if it.path.as_os_str().is_empty() {
+                if i > 0 {
+                    fill_alpha(dc, rc(card_r.left + sc(12), y + sc(5), card_r.right - sc(12), y + sc(6)), pal().text, 0, 24);
+                }
+                SelectObject(dc, f_head);
+                text(dc, &it.title.to_uppercase(), rc(card_r.left + sc(14), y + sc(6), card_r.right - sc(10), y + sc(NAV_HEAD)), pal().dim, DT_LEFT);
+                y += hgt;
+                continue;
+            }
+            let r = rc(card_r.left + sc(8), y + sc(3), card_r.right - sc(8), y + hgt - sc(3));
             let (th, ta) = (hv(5000 + i as i32, hot == i as i32), hv(6000 + i as i32, here == Some(i)));
             let p = press_t(5000 + i as i32);
-            if th.max(ta) > 0.01 || p > 0.0 { fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.3 * p), sc(8)); }
-            if ta > 0.01 { fill(dc, rc(r.left, y + sc(8), r.left + sc(3), y + hgt - sc(8)), mix(pal().active, pal().accent, ta), sc(3)); }
-            let line = rc(r.left, y, r.right, y + sc(NAV_ROW));
+            if th.max(ta) > 0.01 || p > 0.0 {
+                let bg = if ta > 0.01 || p > 0.0 {
+                    mix(mix(pal().bg, pal().accent, 0.22 * ta), pal().accent, 0.3 * p)
+                } else {
+                    mix(pal().bg, pal().text, 0.06 * th)
+                };
+                let a = if glass == 0 { 255 } else if ta > 0.01 || p > 0.0 { (95.0 + 95.0 * ta.max(p)).round() as u8 } else { (68.0 * th).round() as u8 };
+                fill_alpha(dc, r, bg, sc(10), a);
+            }
+            if ta > 0.01 { fill(dc, rc(r.left + sc(2), y + sc(9), r.left + sc(5), y + hgt - sc(9)), mix(pal().active, pal().accent, ta), sc(3)); }
             let ico_col = match it.glyph {
                 "\u{E80F}" => 0x00FF_CD60,
                 "\u{E7F4}" => 0x00FF_C24C,
@@ -2601,18 +3610,21 @@ unsafe fn paint_nav(hwnd: HWND) {
                 "\u{E8D6}" => 0x00B6_72F4,
                 "\u{E714}" => 0x00FA_8BA7,
                 "\u{E718}" => 0x001E_B7F7,
-                _ => mix(pal().dim, pal().accent, ta),
+                _ => mix(pal().dim, pal().accent, ta.max(0.5)),
             };
+            let ibadge = rc(r.left + sc(10), (r.top + r.bottom) / 2 - sc(11), r.left + sc(30), (r.top + r.bottom) / 2 + sc(11));
             SelectObject(dc, f_glyph);
-            text(dc, it.glyph, rc(r.left + sc(10), line.top, r.left + sc(38), line.bottom), ico_col, DT_CENTER);
+            text(dc, it.glyph, ibadge, ico_col, DT_CENTER);
             SelectObject(dc, f_txt);
-            text(dc, &it.title, rc(r.left + sc(44), line.top, r.right - sc(8), line.bottom), mix(pal().dim, pal().text, ta.max(th).max(0.45)), DT_LEFT);
+            text(dc, &it.title, rc(ibadge.right + sc(8), r.top, r.right - sc(8), r.bottom), mix(pal().dim, pal().text, ta.max(th).max(0.55)), DT_LEFT);
             y += hgt;
         }
     });
-    draw_vthumb(dc, cr, nav_total_h(), scroll, max_s, pal().bg, sc(24), sc(4), sc(2), sc(3), sc(3));
-    fill(dc, rc(cr.right - 1, 0, cr.right, cr.bottom), mix(pal().bg, pal().text, 0.06), 0);
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+    if !EX_G.get().is_null() {
+        GdipResetClip(EX_G.get());
+    }
+    draw_vthumb(dc, rc(card_r.left, card_r.top, card_r.right, card_r.bottom), nav_total_h(), scroll, max_s, pal().bg, sc(24), sc(6), sc(3), sc(3), sc(3));
+    present_alpha(wdc, 0, 0, cr.right, cr.bottom, dc, glass);
     SelectObject(dc, of);
     if BUSY.get() { SetTimer(hwnd, 4, 16, None); } else { KillTimer(hwnd, 4); }
     EndPaint(hwnd, &ps);

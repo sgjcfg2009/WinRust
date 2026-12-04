@@ -90,6 +90,7 @@ pub(crate) fn db_uninstall() -> Result<(), String> {
     if exe.is_file() {
         soft("debloat --undo", out(&exe.display().to_string(), &["--undo"]).map(|_| ()));
     }
+    let _ = run("schtasks", &["/delete", "/tn", r"\WinRust\Update apps", "/f"]);
     tool_remove("debloat.exe", &db_dir(), None)
 }
 

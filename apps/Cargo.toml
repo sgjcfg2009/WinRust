@@ -93,8 +93,12 @@ windows = { version = "0.62.2", features = [
     "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
+    "Foundation_Numerics",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
@@ -116,6 +120,7 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.62"
+windows-numerics = "0.3"
 native-windows-gui = { version = "1.0.13", default-features = false, features = ["timer", "clipboard", "cursor", "tray-notification", "high-dpi", "embed-resource"] }
 sysinfo = { version = "0.40.3", default-features = false, features = ["system", "network", "disk"] }
 winapi = { version = "0.3", features = ["debugapi", "winsvc", "processthreadsapi", "winbase", "winnt", "handleapi", "shellapi", "errhandlingapi", "minwindef", "winuser", "wingdi", "winreg", "winerror", "sysinfoapi", "minwinbase", "windef", "commctrl", "winver", "psapi", "libloaderapi", "fileapi", "ioapiset", "ntdef", "setupapi", "guiddef", "securitybaseapi", "synchapi"] }

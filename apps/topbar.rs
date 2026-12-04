@@ -17,6 +17,8 @@ use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
 #[path = "topbar_clip.rs"]
 mod clip;
+#[path = "topbar_genie.rs"]
+mod genie;
 #[path = "topbar_fly.rs"]
 mod fly;
 #[path = "topbar_quick.rs"]
@@ -91,6 +93,9 @@ fn vert() -> bool {
 fn dock() -> bool {
     style() == Style::Dock && !vert()
 }
+fn float_bar() -> bool {
+    i18n::style::bar_style() == 1 && !vert()
+}
 unsafe fn bar_x() -> i32 {
     if i18n::style::side() == i18n::style::Side::Left { -bar_off() } else { GetSystemMetrics(SM_CXSCREEN) - bar_h() + bar_off() }
 }
@@ -104,13 +109,16 @@ unsafe fn axis_len() -> i32 {
     GetSystemMetrics(if vert() { SM_CYSCREEN } else { SM_CXSCREEN })
 }
 fn dock_gap() -> i32 {
-    if dock() { sc(8) } else { 0 }
+    if dock() || float_bar() { sc(8) } else { 0 }
 }
 unsafe fn bar_x_w() -> (i32, i32) {
     let cx = GetSystemMetrics(SM_CXSCREEN);
     if dock() {
         let w = (cx * 3 / 5).max(sc(720)).min(cx);
         ((cx - w) / 2, w)
+    } else if float_bar() {
+        let pad = sc(8);
+        (pad, (cx - pad * 2).max(sc(320)))
     } else {
         (0, cx)
     }
@@ -246,6 +254,9 @@ thread_local! {
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static ORDER: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
     static BAR_P: Cell<f32> = const { Cell::new(0.0) };
+    static BAR_FROM: Cell<f32> = const { Cell::new(0.0) };
+    static BAR_TARGET: Cell<f32> = const { Cell::new(1.0) };
+    static BAR_T0: Cell<u64> = const { Cell::new(0) };
     static DESK_T: Cell<u64> = const { Cell::new(0) };
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
     static OLD_STATE: Cell<usize> = const { Cell::new(ABS_ALWAYSONTOP as usize) };
@@ -808,7 +819,7 @@ unsafe fn place(hwnd: HWND) {
     let mut ab: APPBARDATA = zeroed();
     ab.cbSize = size_of::<APPBARDATA>() as u32;
     ab.hWnd = hwnd;
-    let strip = if dock() || i18n::style::autohide() { 0 } else { bar_h() };
+    let strip = if dock() || i18n::style::autohide() { 0 } else { bar_h() + dock_gap() + if float_bar() { sc(6) } else { 0 } };
     if vert() {
         let left = i18n::style::side() == i18n::style::Side::Left;
         ab.uEdge = if left { ABE_LEFT } else { ABE_RIGHT };
@@ -1686,7 +1697,7 @@ fn layout(w: i32) -> Layout {
     let total_w = n * (bw + gap) - gap;
     let right_limit = (apps.0 - sc(8) - total_w).max(left_pad);
     let centered = (w - total_w) / 2;
-    let x0 = if i18n::style::align_left() { left_pad } else { centered }.min(right_limit).max(left_pad);
+    let x0 = if i18n::style::align_left() || float_bar() { left_pad } else { centered }.min(right_limit).max(left_pad);
     Layout { x0, bw, gap, apps, sys, clock }
 }
 
@@ -1752,11 +1763,49 @@ unsafe fn glow(dc: HDC, on: bool, r: RECT, to: u32, rad: i32) {
 }
 
 fn bar_off() -> i32 {
-    if BAR_P.get() < 0.5 { bar_h() + dock_gap() } else { 0 }
+    let t = ease(BAR_P.get().clamp(0.0, 1.0));
+    ((1.0 - t) * (bar_h() + dock_gap()) as f32).round() as i32
+}
+
+unsafe fn bar_anim_tick(hwnd: HWND) {
+    const BAR_ANIM_MS: f32 = 180.0;
+    let target = BAR_TARGET.get();
+    let from = BAR_FROM.get();
+    let elapsed = now_ms().saturating_sub(BAR_T0.get()) as f32;
+    let raw = (elapsed / BAR_ANIM_MS).clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - raw).powi(3);
+    let next = if raw >= 1.0 {
+        KillTimer(hwnd, 9);
+        target
+    } else {
+        from + (target - from) * eased
+    };
+    BAR_P.set(next);
+    if next > 0.0 {
+        if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let (px, py) = bar_pos();
+        SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    } else {
+        ShowWindow(hwnd, SW_HIDE);
+    }
 }
 
 unsafe fn bar_step(hwnd: HWND) {
     let target = if FULLSCREEN.load(Relaxed) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
+    BAR_TARGET.set(target);
+    if !FULLSCREEN.load(Relaxed) && genie::animations_enabled() && (BAR_P.get() - target).abs() > 0.001 {
+        BAR_FROM.set(BAR_P.get());
+        BAR_T0.set(now_ms());
+        if target > 0.0 && IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        SetTimer(hwnd, 9, 16, None);
+        bar_anim_tick(hwnd);
+        return;
+    }
+    KillTimer(hwnd, 9);
     BAR_P.set(target);
     if target > 0.0 {
         if IsWindowVisible(hwnd) == 0 {
@@ -2726,14 +2775,6 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     BG.set((dc, bmp, key));
     fill(dc, cr, pal().bg, 0);
     winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
-    if vert() {
-        let x = if i18n::style::side() == i18n::style::Side::Left { cr.right - 1 } else { 0 };
-        fill(dc, RECT { left: x, top: 0, right: x + 1, bottom: h }, pal().line, 0);
-    }
-    let edge = if at_top() { h - 1 } else { 0 };
-    if !vert() {
-        fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
-    }
     dc
 }
 
@@ -2777,6 +2818,45 @@ unsafe fn bar_backbuf(wdc: HDC, w: i32, h: i32, ulw: bool) -> (HDC, *mut std::ff
     (dc, bits)
 }
 
+unsafe fn paint_bar_glass(dc: HDC, fg_g: *mut GpGraphics, cr: RECT, h: i32, is_dock: bool, is_float: bool, op: u8, glass: u8) {
+    let rad = if style().square() { 0 } else if is_dock { h } else if is_float { sc(14) * 2 } else { 0 };
+    let bg_a = ((255 * op as u32) / 100).max(1) as u8;
+    let base_a = |def: u8| -> u8 {
+        if op == 100 { def } else { ((op as u32 * def as u32) / 100).max(8) as u8 }
+    };
+    match glass {
+        1 => {
+            let a = base_a(110);
+            fill_argb(dc, cr, pal().bg, a, rad);
+        }
+        2 => {
+            let a = base_a(28);
+            fill_argb(dc, cr, pal().bg, a, rad);
+        }
+        3 => {
+            let a = base_a(54);
+            fill_argb(dc, cr, pal().bg, a, rad);
+        }
+        4 => {
+            let light = style().light();
+            let tint_c = if light { rgb(248, 250, 255) } else { rgb(9, 9, 9) };
+            let tint_a = base_a(if light { 46 } else { 22 });
+            let _ = fg_g;
+            fill_argb(dc, cr, tint_c, tint_a, rad);
+        }
+        _ => {
+            if is_dock {
+                fill_argb(dc, cr, pal().bg, bg_a, h);
+            } else if is_float {
+                let float_a = if op == 100 { 165u8 } else { bg_a };
+                fill_argb(dc, cr, pal().bg, float_a, rad);
+            } else {
+                fill_argb(dc, cr, pal().bg, bg_a, 0);
+            }
+        }
+    }
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
@@ -2787,20 +2867,18 @@ unsafe fn paint(hwnd: HWND) {
         EndPaint(hwnd, &ps);
         return;
     }
+    sync_bar_rgn(hwnd);
     let op = i18n::style::bar_opacity();
+    let glass = i18n::style::bar_glass();
     let is_dock = dock();
-    let ulw = op < 100 || is_dock;
-    let (dc, bits) = bar_backbuf(wdc, cr.right, h, ulw);
-    let bg_a = ((255 * op as u32) / 100).max(1) as u32;
-    if ulw && !bits.is_null() {
+    let is_float = float_bar();
+    let use_dwm = matches!(glass, 1 | 2 | 4);
+    let ulw = !use_dwm && (op < 100 || is_dock || is_float || glass == 3);
+    let need_dib32 = use_dwm || ulw;
+    let (dc, bits) = bar_backbuf(wdc, cr.right, h, need_dib32);
+    if need_dib32 && !bits.is_null() {
         let buf = std::slice::from_raw_parts_mut(bits as *mut u32, (cr.right * h) as usize);
-        if is_dock {
-            buf.fill(0);
-        } else {
-            let c = pal().bg;
-            let (r, g, b) = (((c & 255) * bg_a / 255), (((c >> 8) & 255) * bg_a / 255), (((c >> 16) & 255) * bg_a / 255));
-            buf.fill((bg_a << 24) | (r << 16) | (g << 8) | b);
-        }
+        buf.fill(0);
         FRAME_BITS.set((bits as *mut u32, cr.right, h));
         let (mut gp_bmp, mut fg_g, gbits, gw, gh) = BAR_GP.get();
         if gp_bmp.is_null() || fg_g.is_null() || gbits != bits || gw != cr.right || gh != h {
@@ -2816,10 +2894,7 @@ unsafe fn paint(hwnd: HWND) {
             GdipResetClip(fg_g);
         }
         FRAME_G.set(fg_g);
-        if is_dock {
-            fill_argb(dc, cr, pal().bg, bg_a as u8, h);
-            stroke_round(dc, cr, pal().line, bg_a as u8, h, 1.0);
-        }
+        paint_bar_glass(dc, fg_g, cr, h, is_dock, is_float, op, glass);
     } else {
         FRAME_BITS.set((null_mut(), 0, 0));
         BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
@@ -2941,9 +3016,29 @@ unsafe fn paint(hwnd: HWND) {
     if ulw && !bits.is_null() {
         EndPaint(hwnd, &ps);
         LayeredBuf::present(hwnd, cr.right, h, dc);
+    } else if use_dwm && !bits.is_null() {
+        FRAME_G.set(null_mut());
+        FRAME_BITS.set((null_mut(), 0, 0));
+        GdiFlush();
+        FillRect(wdc, &cr, GetStockObject(BLACK_BRUSH as i32) as HBRUSH);
+        GdiAlphaBlend(
+            wdc,
+            0,
+            0,
+            cr.right,
+            h,
+            dc,
+            0,
+            0,
+            cr.right,
+            h,
+            BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 },
+        );
+        EndPaint(hwnd, &ps);
     } else {
         FRAME_G.set(null_mut());
         FRAME_BITS.set((null_mut(), 0, 0));
+        GdiFlush();
         BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
         EndPaint(hwnd, &ps);
     }
@@ -3079,6 +3174,7 @@ unsafe fn vdesk_restore_all() {
 }
 
 unsafe fn close_window(w: HWND) {
+    genie::close(w, dock_rect_for(w));
     if PostMessageW(w, WM_CLOSE, 0, 0) == 0 {
         let mut pid = 0u32;
         GetWindowThreadProcessId(w, &mut pid);
@@ -3544,12 +3640,13 @@ unsafe fn win_num(n: usize) {
     let i = wins.iter().position(|&w| w == GetForegroundWindow());
     let w = i.map_or(wins[0], |i| wins[(i + 1) % wins.len()]);
     if wins.len() == 1 && i.is_some() {
-        ShowWindowAsync(w, SW_MINIMIZE);
+        minimize_window(w);
     } else {
         if IsIconic(w) != 0 {
-            ShowWindowAsync(w, SW_RESTORE);
+            restore_window(w);
+        } else {
+            force_fg(w);
         }
-        force_fg(w);
     }
 }
 
@@ -3606,19 +3703,21 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                         None => wins[0],
                     };
                     if IsIconic(next) != 0 {
-                        ShowWindowAsync(next, SW_RESTORE);
+                        restore_window(next);
+                    } else {
+                        force_fg(next);
                     }
-                    force_fg(next);
                 }
                 (Some(&w), true) => {
                     let fg = GetForegroundWindow();
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
-                        ShowWindowAsync(fg, SW_MINIMIZE);
-                    } else {
+                        minimize_window(fg);
+                    } else if !genie::is_animating(w) {
                         if IsIconic(w) != 0 {
-                            ShowWindowAsync(w, SW_RESTORE);
+                            restore_window(w);
+                        } else {
+                            force_fg(w);
                         }
-                        force_fg(w);
                     }
                 }
                 _ => {}
@@ -3649,6 +3748,24 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
     }
     let (top, x) = (bar_top() + sc(4), x + bar_x_w().0);
     (*info).rc = RECT { left: x, top, right: x + l.bw, bottom: top + bar_h() - sc(8) };
+}
+
+unsafe fn dock_rect_for(w: HWND) -> RECT {
+    let bar = BAR.load(Relaxed) as HWND;
+    if !bar.is_null() {
+        let mut info = ShellHookInfo { hwnd: w, rc: zeroed() };
+        min_rect(&mut info, bar);
+        return info.rc;
+    }
+    RECT { left: 0, top: 0, right: 40, bottom: 40 }
+}
+
+pub(crate) unsafe fn minimize_window(w: HWND) {
+    genie::minimize(w, dock_rect_for(w));
+}
+
+pub(crate) unsafe fn restore_window(w: HWND) {
+    genie::restore(w, dock_rect_for(w));
 }
 
 unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
@@ -3686,6 +3803,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return 1;
         }
         let code = wp & 0x7FFF;
+        if code == 2 && lp != 0 {
+            genie::forget(lp as HWND);
+        }
         if code == 6 && lp != 0 {
             queue_badge_refresh(lp as HWND);
         }
@@ -3730,6 +3850,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_TIMER if wp == 6 => hide_tip(hwnd),
+        WM_TIMER if wp == 9 => bar_anim_tick(hwnd),
         WM_TIMER if wp == 3 => fs_update(hwnd),
         WM_TIMER if wp == 7 => {
             KillTimer(hwnd, 7);

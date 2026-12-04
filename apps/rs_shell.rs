@@ -8,7 +8,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, HWND},
-    System::Threading::{CreateEventW, OpenProcess, WaitForMultipleObjects, WaitForSingleObject},
+    System::Threading::{CreateEventW, OpenProcess, WaitForMultipleObjects},
     UI::{
         Input::KeyboardAndMouse::{MOD_NOREPEAT, MOD_WIN, RegisterHotKey, UnregisterHotKey},
         Shell::ShellExecuteW,
@@ -247,7 +247,9 @@ fn launch_autostart_entry(c: &str) {
                 cmd.raw_arg(&args);
             }
             let r = cmd.spawn();
-            log(&format!("start exe {exe} -> {:?}", r.map(|_| ())));
+            if let Err(e) = r {
+                log(&format!("ERROR start exe {exe}: {e}"));
+            }
             return;
         }
     }
@@ -259,7 +261,9 @@ fn launch_autostart_entry(c: &str) {
     let r = with_wide("open", |verb| {
         with_wide(target, |file| unsafe { ShellExecuteW(ptr::null_mut(), verb, file, ptr::null(), ptr::null(), SW_SHOWNORMAL) as isize })
     });
-    log(&format!("shellexec {target} -> ok={}", r > 32));
+    if r <= 32 {
+        log(&format!("ERROR shellexec {target} -> code={r}"));
+    }
 }
 
 fn dir() -> PathBuf {
@@ -380,22 +384,31 @@ fn trigger_task_or_spawn(task_name: &str, exe: &PathBuf) -> Option<Child> {
         && winrust_common::reg::exists(&format!(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\{task_name}"), None)
     {
         if quiet("schtasks").args(["/run", "/tn", task_name]).status().is_ok_and(|s| s.success()) {
-            log(&format!("{task_name} triggered via scheduled task"));
             return None;
         }
     }
     let r = quiet(exe).spawn();
-    log(&format!("{task_name} spawn -> {:?}", r.as_ref().map(|_| ())));
+    if let Err(ref e) = r {
+        log(&format!("ERROR {task_name} spawn: {e}"));
+    }
     r.ok()
 }
 
 fn run_shell() {
-    log("start (direct shell)");
     ensure_arw_hide();
     winrust_common::settings::mark_autostart_done();
 
     let ev_desk = with_wide("Local\\WinRust-DesktopReady", |w| unsafe { CreateEventW(ptr::null(), 1, 0, w) });
     let ev_bar = with_wide("Local\\WinRust-BarReady", |w| unsafe { CreateEventW(ptr::null(), 1, 0, w) });
+
+    let desktop = dir().join("rust-explorer.exe");
+    let has_desk = desktop.exists();
+    let desktop_up = || unsafe { !FindWindowW(PROGMAN_CLS.as_ptr(), RS_DESKTOP_TITLE.as_ptr()).is_null() };
+    if has_desk && !desktop_up() {
+        if let Err(e) = quiet(&desktop).arg("--desktop").spawn() {
+            log(&format!("ERROR desktop spawn: {e}"));
+        }
+    }
 
     let bar_exe = find_exe("topbar.exe");
     let has_bar = bar_exe.exists();
@@ -409,33 +422,27 @@ fn run_shell() {
         let _ = bar_tx.send(None);
     }
 
-    let hotkeys = find_exe("reshell.exe");
-    if hotkeys.exists() && winrust_common::proc::pids("reshell.exe").is_empty() {
-        let hk = hotkeys.clone();
-        thread::spawn(move || {
-            let _ = trigger_task_or_spawn("reshell", &hk);
-        });
-    }
-
-    let desktop = dir().join("rust-explorer.exe");
-    let has_desk = desktop.exists();
-    let desktop_up = || unsafe { !FindWindowW(PROGMAN_CLS.as_ptr(), RS_DESKTOP_TITLE.as_ptr()).is_null() };
-    if has_desk && !desktop_up() {
-        log(&format!("desktop spawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ())));
-    }
-
-    let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_millis(1500) {
-        let desk_ready = !has_desk
-            || (!ev_desk.is_null() && unsafe { WaitForSingleObject(ev_desk, 0) } == 0)
-            || desktop_up();
-        let bar_ready = !has_bar
-            || (!ev_bar.is_null() && unsafe { WaitForSingleObject(ev_bar, 0) } == 0)
-            || bar_up();
-        if desk_ready && bar_ready {
-            break;
+    if !has_bar {
+        let hotkeys = find_exe("reshell.exe");
+        if hotkeys.exists() && winrust_common::proc::pids("reshell.exe").is_empty() {
+            thread::spawn(move || {
+                let _ = trigger_task_or_spawn("reshell", &hotkeys);
+            });
         }
-        thread::sleep(Duration::from_millis(15));
+    }
+
+    let mut wait_handles: [HANDLE; 2] = [ptr::null_mut(); 2];
+    let mut wait_count = 0u32;
+    if has_desk && !desktop_up() && !ev_desk.is_null() {
+        wait_handles[wait_count as usize] = ev_desk;
+        wait_count += 1;
+    }
+    if has_bar && !bar_up() && !ev_bar.is_null() {
+        wait_handles[wait_count as usize] = ev_bar;
+        wait_count += 1;
+    }
+    if wait_count > 0 {
+        unsafe { WaitForMultipleObjects(wait_count, wait_handles.as_ptr(), 1, 1500) };
     }
     if !ev_desk.is_null() {
         unsafe { CloseHandle(ev_desk) };
@@ -445,14 +452,12 @@ fn run_shell() {
     }
 
     winrust_common::signal_shell_ready();
-    log(&format!("shell ready signaled in {} ms", t0.elapsed().as_millis()));
 
     thread::spawn(move || {
         winrust_common::set_background_io_thread();
         let wp = thread::spawn(refresh_wallpaper_cache);
         thread::sleep(Duration::from_millis(250));
         let list = autostart();
-        log(&format!("autostart: {} entries", list.len()));
         for c in list {
             launch_autostart_entry(&c);
         }
@@ -467,9 +472,9 @@ fn run_shell() {
 }
 
 fn hotkey_loop() {
-    let has_reshell = find_exe("reshell.exe").exists();
+    let has_hook = find_exe("topbar.exe").exists() || find_exe("reshell.exe").exists();
     unsafe {
-        if !has_reshell {
+        if !has_hook {
             RegisterHotKey(ptr::null_mut(), 1, MOD_WIN | MOD_NOREPEAT, 'D' as u32);
             RegisterHotKey(ptr::null_mut(), 2, MOD_WIN | MOD_NOREPEAT, 'E' as u32);
         }
@@ -484,7 +489,7 @@ fn hotkey_loop() {
                 _ => {}
             }
         }
-        if !has_reshell {
+        if !has_hook {
             UnregisterHotKey(ptr::null_mut(), 1);
             UnregisterHotKey(ptr::null_mut(), 2);
         }
@@ -536,7 +541,9 @@ fn supervise(mut bar_child: Option<Child>) {
         if has_desk && desktop_hwnd().is_null() && !winrust_common::settings::explorer_lent() {
             dmiss += 1;
             if dmiss >= 2 {
-                log(&format!("desktop respawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ())));
+                if let Err(e) = quiet(&desktop).arg("--desktop").spawn() {
+                    log(&format!("ERROR desktop respawn: {e}"));
+                }
                 dmiss = 0;
             }
         } else {
@@ -575,7 +582,6 @@ fn replace_on() -> bool {
 
 fn kill_shell_explorer() {
     winrust_common::proc::kill_shell_explorers();
-    log("explorer shell stopped");
 }
 
 const AUTOSTART_GRACE: Duration = Duration::from_secs(90);
@@ -612,19 +618,21 @@ fn may_end_explorer(markers: bool, since_start: Duration, all_running: bool, unt
 }
 
 fn start_shell_explorer() {
-    let r = winrust_common::proc::start_shell_explorer();
-    log(&format!("explorer shell started -> {:?}", r.map(|_| ())));
+    if let Err(e) = winrust_common::proc::start_shell_explorer() {
+        log(&format!("ERROR explorer shell start: {e}"));
+    }
 }
 
 fn overlay() {
     let replace = replace_on();
-    log(&format!("overlay start (replace explorer: {replace})"));
     ensure_arw_hide();
     winrust_common::wait_shell_ready();
     let desktop = dir().join("rust-explorer.exe");
     let up = || unsafe { !FindWindowW(PROGMAN_CLS.as_ptr(), RS_DESKTOP_TITLE.as_ptr()).is_null() };
     if desktop.exists() && !up() {
-        log(&format!("desktop spawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ())));
+        if let Err(e) = quiet(&desktop).arg("--desktop").spawn() {
+            log(&format!("ERROR desktop spawn: {e}"));
+        }
     }
     let bar_exe = find_exe("topbar.exe");
     let has_bar = bar_exe.exists();
@@ -634,11 +642,13 @@ fn overlay() {
             let _ = trigger_task_or_spawn("topbar", &be);
         });
     }
-    let hk = find_exe("reshell.exe");
-    if hk.exists() && winrust_common::proc::pids("reshell.exe").is_empty() {
-        thread::spawn(move || {
-            let _ = trigger_task_or_spawn("reshell", &hk);
-        });
+    if !has_bar {
+        let hk = find_exe("reshell.exe");
+        if hk.exists() && winrust_common::proc::pids("reshell.exe").is_empty() {
+            thread::spawn(move || {
+                let _ = trigger_task_or_spawn("reshell", &hk);
+            });
+        }
     }
     thread::spawn(|| {
         winrust_common::set_background_io_thread();
@@ -658,9 +668,6 @@ fn overlay_watch(replace: bool, has_bar: bool, desktop: PathBuf, up: impl Fn() -
     let (mut starts, mut misses, mut dmiss, mut stable, mut killed) = (0, 0, 0, 0, false);
     let began = Instant::now();
     let (expected, untracked) = if replace { expected_autostart(&autostart()) } else { (vec![], 0) };
-    if replace {
-        log(&format!("autostart to wait for: {} exe(s) {:?}, {} other entr(ies)", expected.len(), expected, untracked));
-    }
     loop {
         if !replace || killed {
             let bar = if has_bar { bar_hwnd() } else { ptr::null_mut() };
@@ -698,7 +705,6 @@ fn overlay_watch(replace: bool, has_bar: bool, desktop: PathBuf, up: impl Fn() -
                 let missing = missing_autostart(&expected, &procs);
                 let markers = startup_run();
                 if may_end_explorer(markers, began.elapsed(), missing.is_empty(), untracked) {
-                    log(&format!("autostart done (markers: {markers}, after {} s, not running: {missing:?})", began.elapsed().as_secs()));
                     kill_shell_explorer();
                     killed = true;
                 }
@@ -707,7 +713,9 @@ fn overlay_watch(replace: bool, has_bar: bool, desktop: PathBuf, up: impl Fn() -
         let lent = || winrust_common::settings::explorer_lent() || (replace && killed && !winrust_common::proc::shell_explorers().is_empty());
         dmiss = if has_desk && !up() && !lent() { dmiss + 1 } else { 0 };
         if dmiss >= 2 {
-            log(&format!("desktop respawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ())));
+            if let Err(e) = quiet(&desktop).arg("--desktop").spawn() {
+                log(&format!("ERROR desktop respawn: {e}"));
+            }
             dmiss = 0;
         }
         if !has_bar || bar_up() {
@@ -742,7 +750,6 @@ fn bootstrap() -> bool {
     let t = Instant::now();
     match quiet(&real).spawn() {
         Ok(mut child) => {
-            log(&format!("loader: started {}", real.display()));
             let _ = child.wait();
             t.elapsed() > Duration::from_secs(3)
         }

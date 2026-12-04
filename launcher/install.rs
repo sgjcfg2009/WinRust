@@ -752,6 +752,65 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
     Ok(format!("{} {}.{note}", p.name, if was { "updated" } else { "installed" }))
 }
 
+pub(crate) fn cleanup_winrust_leftovers(keep_log: bool) {
+    let _ = run("schtasks", &["/delete", "/tn", r"\WinRust\Update apps", "/f"]);
+    let _ = run("schtasks", &["/delete", "/tn", r"\WinRust", "/f"]);
+    for task in ["WinRust-update", "rs-overlay", "topbar", "reshell", "rs-launcher", "rtaskmgr"] {
+        stop_and_delete_task(task);
+    }
+    for val in ["rs-overlay", "topbar", "reshell", "rs-launcher", "WinRustNightLight"] {
+        winrust_common::reg::delete_value(RUN_KEY, Some(val));
+    }
+    for k in [
+        r"HKCU\Software\WinRust",
+        r"HKCU\Software\rs-shell",
+        r"HKLM\SOFTWARE\WinRust",
+        r"HKLM\SOFTWARE\plugin-launcher",
+    ] {
+        winrust_common::reg::delete_tree(k);
+    }
+    for lnk in ["Task manager", "Rust Explorer", "WinRust Settings", "Photo viewer"] {
+        rm_file(&start_lnk(lnk));
+    }
+    rm_file(&rx_lnk());
+    rm_dir(&program_files().join("WinRust"));
+    rm_dir(&program_data().join("plugin-launcher"));
+    if let Some(ad) = appdata() {
+        rm_dir(&ad.join("WinRust"));
+        for d in ["rust-explorer", "rs-search", "rtaskmgr", "topbar-taskband"] {
+            rm_dir(&ad.join(d));
+        }
+        for f in [
+            "topbar-usage.txt",
+            "topbar-tray.txt",
+            "topbar-start.txt",
+            "topbar-pins.txt",
+            "topbar-pin-order.txt",
+            "topbar-explorer-pin.txt",
+            "topbar-taskbar-state.txt",
+        ] {
+            rm_file(&ad.join(f));
+        }
+    }
+    if let Some(lad) = local_appdata() {
+        for d in ["WinRust", "rs-shell", "rust-explorer", "rs-search", "rtaskmgr"] {
+            rm_dir(&lad.join(d));
+        }
+    }
+    let pd = program_data().join("WinRust");
+    if !keep_log {
+        rm_dir(&pd);
+    } else if let Ok(entries) = fs::read_dir(&pd) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("winrust.log")) {
+                continue;
+            }
+            if p.is_dir() { rm_dir(&p); } else { rm_file(&p); }
+        }
+    }
+}
+
 pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
     require_elevated()?;
     let p = &PLUGINS[i];
@@ -767,6 +826,9 @@ pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
     let any_left = PLUGINS.iter().any(|pl| (pl.installed)());
     if any_left || !w.is_empty() {
         log(&format!("{}: removed {}", p.name, w.join(" | ")));
+    }
+    if !any_left {
+        cleanup_winrust_leftovers(!w.is_empty());
     }
     let note = warnings_note(&w);
     Ok(format!("{} removed.{note}", p.name))
@@ -826,7 +888,11 @@ pub(crate) fn rollback_core(hwnd: Option<isize>) -> Result<String, String> {
     }
 
     let warnings = WARN.lock().unwrap_or_else(|e| e.into_inner()).join(" | ");
-    let note = if warnings.is_empty() && !warned { "" } else {
+    let has_warn = !warnings.is_empty() || warned;
+    if remaining.is_empty() && errs.is_empty() {
+        cleanup_winrust_leftovers(has_warn);
+    }
+    let note = if !has_warn { "" } else {
         if !warnings.is_empty() {
             log(&format!("rollback: {warnings}"));
         }

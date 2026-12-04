@@ -101,9 +101,13 @@ pub fn reload() {
     store(load_style());
     HIDE.store(u8::MAX, Relaxed);
     LEFT.store(u8::MAX, Relaxed);
+    START_LEFT.store(u8::MAX, Relaxed);
     SIDE.store(u8::MAX, Relaxed);
     OPACITY.store(u8::MAX, Relaxed);
     START_OPACITY.store(u8::MAX, Relaxed);
+    BAR_STYLE.store(u8::MAX, Relaxed);
+    BAR_GLASS.store(u8::MAX, Relaxed);
+    EX_GLASS.store(u8::MAX, Relaxed);
     SIZE.store(u8::MAX, Relaxed);
     START_SIZE.store(u8::MAX, Relaxed);
     MON.store(u8::MAX, Relaxed);
@@ -183,6 +187,16 @@ pub fn align_left() -> bool {
 
 pub fn set_align_left(on: bool) {
     store_bool(&LEFT, "align-left.txt", on);
+}
+
+static START_LEFT: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub fn start_left() -> bool {
+    load_bool(&START_LEFT, "start-left.txt")
+}
+
+pub fn set_start_left(on: bool) {
+    store_bool(&START_LEFT, "start-left.txt", on);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -453,10 +467,18 @@ pub fn reset_all() {
     write_cfg("autohide.txt", "0");
     LEFT.store(0, Relaxed);
     write_cfg("align-left.txt", "0");
+    START_LEFT.store(0, Relaxed);
+    write_cfg("start-left.txt", "0");
     MON.store(0, Relaxed);
     write_cfg("alttab-monitor.txt", "0");
     OPACITY.store(100, Relaxed);
     write_cfg("bar-opacity.txt", "100");
+    BAR_STYLE.store(0, Relaxed);
+    write_cfg("bar-style.txt", "0");
+    BAR_GLASS.store(0, Relaxed);
+    write_cfg("bar-glass.txt", "0");
+    EX_GLASS.store(0, Relaxed);
+    write_cfg("ex-glass.txt", "0");
     if let Some(f) = cfg_file("colors.txt") {
         let _ = std::fs::remove_file(f);
     }
@@ -728,6 +750,44 @@ pub fn set_bar_size(v: u8) {
     store_u8(&SIZE, "bar-size.txt", v, 0, 2);
 }
 
+static BAR_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub fn bar_style() -> u8 {
+    load_u8(&BAR_STYLE, "bar-style.txt", 0, 0, 1)
+}
+
+pub fn set_bar_style(v: u8) {
+    store_u8(&BAR_STYLE, "bar-style.txt", v, 0, 1);
+}
+
+static BAR_GLASS: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub fn bar_glass() -> u8 {
+    load_u8(&BAR_GLASS, "bar-glass.txt", 0, 0, 4)
+}
+
+pub fn set_bar_glass(v: u8) {
+    store_u8(&BAR_GLASS, "bar-glass.txt", v, 0, 4);
+}
+
+static EX_GLASS: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub fn ex_glass() -> u8 {
+    load_u8(&EX_GLASS, "ex-glass.txt", 0, 0, 5)
+}
+
+pub fn set_ex_glass(v: u8) {
+    store_u8(&EX_GLASS, "ex-glass.txt", v, 0, 5);
+}
+
+pub fn effective_ex_glass() -> u8 {
+    match ex_glass() {
+        0 => bar_glass(),
+        5 => 0,
+        g => g,
+    }
+}
+
 static START_SIZE: AtomicU8 = AtomicU8::new(u8::MAX);
 
 pub fn start_size() -> u8 {
@@ -768,5 +828,9 @@ pub fn work_insets_for(s: Style, sd: Side, bsize: u8, hide: bool, scale: f32) ->
 }
 
 pub fn expected_work_insets(scale: f32) -> (i32, i32, i32, i32) {
-    work_insets_for(style(), side(), bar_size(), autohide(), scale)
+    let mut w = work_insets_for(style(), side(), bar_size(), autohide(), scale);
+    if bar_style() == 1 && side() == Side::Bottom && style() != Style::Dock && !autohide() {
+        w.3 += (14.0 * scale).round() as i32;
+    }
+    w
 }

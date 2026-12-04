@@ -294,8 +294,8 @@ pub fn is_cut_row(dir: &Path, name: &str) -> bool {
 }
 
 fn sync_cut_visuals() {
-    let (list, dir, thumbs, len) = ST.with_borrow(|st| (st.list, st.dir.clone(), st.thumbs, st.rows.len()));
-    if thumbs || desk() {
+    let (list, dir, len) = ST.with_borrow(|st| (st.list, st.dir.clone(), st.rows.len()));
+    if desk() {
         for i in 0..len {
             let cut = ST.with_borrow(|st| st.rows.get(i).is_some_and(|r| !r.hdr && is_cut_row(&dir, &r.name)));
             let mut it: LVITEMW = unsafe { std::mem::zeroed() };
@@ -535,7 +535,13 @@ fn open_terminal(dir: &Path) {
 }
 
 fn is_details_mode() -> bool {
-    !desk() && !THUMBS.load(Relaxed) && cur_dir() != Path::new(THIS_PC_KEY)
+    !desk() && cur_dir() != Path::new(THIS_PC_KEY)
+}
+
+pub fn request_thumb(row: usize, p: PathBuf) {
+    if let Some(tx) = TX.get() {
+        let _ = tx.send((GEN.load(std::sync::atomic::Ordering::Relaxed), row, p));
+    }
 }
 
 fn begin_rename(h: HWND) {
@@ -737,7 +743,7 @@ unsafe fn apply_icon_size(list: HWND) {
         SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | flag) as isize
     };
     put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, il);
-    let (cx, cy) = match tier { 0 => (76, 64), 2 => (108, 116), _ => (88, 96) };
+    let (cx, cy) = match tier { 0 => (80, 68), 2 => (114, 118), _ => (94, 98) };
     put(list, LVM_SETICONSPACING, 0, ((ui::sc(cy) as isize) << 16) | ui::sc(cx) as isize);
 }
 fn icons_hidden() -> bool { icons_marker().exists() }
@@ -1289,12 +1295,9 @@ fn load_inner(h: HWND, dir: PathBuf, force: bool) {
         desk::fill(list, n);
     } else if dir == Path::new(THIS_PC_KEY) {
         put(list, LVM_SETITEMCOUNT, 0, 0);
-    } else if !THUMBS.load(Relaxed) {
+    } else {
         put(list, LVM_SETITEMCOUNT, 0, 0);
         unsafe { ui::sync_details_layout(list, n, !same_dir) };
-    } else {
-        put(list, LVM_SETITEMCOUNT, n, if same_dir { 0x0002 } else { 0 });
-        unsafe { ui::refresh_list(list) };
     }
     sync_cut_visuals();
     watch_set(h, &dir);
@@ -1321,14 +1324,8 @@ fn search_apply(h: HWND, q: &str, rows: Vec<Row>, more: &str, indexed: bool) {
     unsafe { SetWindowTextW(h, w(&title).as_ptr()) };
     let list = ST.with_borrow_mut(|st| { st.rows = rows; st.list });
     reset_thumbs();
-    if !THUMBS.load(Relaxed) {
-        put(list, LVM_SETITEMCOUNT, 0, 0);
-        unsafe { ui::sync_details_layout(list, n, true) };
-    } else {
-        put(list, LVM_DELETEALLITEMS, 0, 0);
-        put(list, LVM_SETITEMCOUNT, n, 0);
-        unsafe { ui::refresh_list(list) };
-    }
+    put(list, LVM_SETITEMCOUNT, 0, 0);
+    unsafe { ui::sync_details_layout(list, n, true) };
 }
 
 fn search(h: HWND, q: &str) {
@@ -1433,6 +1430,7 @@ fn reset_thumbs() {
     GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let himl = ST.with_borrow(|st| st.himl);
     unsafe { ImageList_Remove(himl as _, -1) };
+    ui::clear_thumb_cache();
 }
 
 fn reload_select_new(h: HWND) {
@@ -1510,7 +1508,7 @@ fn selected() -> (HWND, PathBuf, Vec<PathBuf>) {
             }
             return (st.list, st.dir.clone(), sel);
         }
-        if !desk() && !THUMBS.load(Relaxed) {
+        if !desk() {
             for i in ui::details_selected_indices() {
                 if let Some(r) = st.rows.get(i).filter(|r| !r.hdr) {
                     sel.push(st.dir.join(&r.name));
@@ -1561,9 +1559,9 @@ fn tab_close_at(h: HWND, i: usize) {
 }
 
 fn toggle_view(h: HWND) {
-    let (list, on) = ST.with_borrow_mut(|st| { st.thumbs = !st.thumbs; (st.list, st.thumbs) });
+    let (list, on, n) = ST.with_borrow_mut(|st| { st.thumbs = !st.thumbs; (st.list, st.thumbs, st.rows.len()) });
     THUMBS.store(on, Relaxed);
-    put(list, LVM_SETVIEW, if on { LV_VIEW_ICON } else { LV_VIEW_DETAILS } as usize, 0);
+    unsafe { ui::sync_details_layout(list, n, false) };
     reload_force(h);
 }
 
@@ -2811,6 +2809,48 @@ unsafe fn delete_word(h: HWND) {
 
 unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if m == WM_PAINT && winrust_common::style::effective_ex_glass() != 0 {
+            use windows_sys::Win32::Graphics::Gdi::*;
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let wdc = BeginPaint(h, &mut ps);
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            if cr.right > 0 && cr.bottom > 0 {
+                let mut bi: BITMAPINFO = std::mem::zeroed();
+                bi.bmiHeader = BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: cr.right,
+                    biHeight: -cr.bottom,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..std::mem::zeroed()
+                };
+                let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+                let mem = CreateCompatibleDC(wdc);
+                let bmp = CreateDIBSection(wdc, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+                if !mem.is_null() && !bmp.is_null() && !bits.is_null() {
+                    let old = SelectObject(mem, bmp as HGDIOBJ);
+                    let px = std::slice::from_raw_parts_mut(bits as *mut u32, (cr.right * cr.bottom) as usize);
+                    let pc = ui::pill();
+                    let bg_px = 0xFF00_0000 | ((pc & 255) << 16) | (pc & 0xFF00) | ((pc >> 16) & 255);
+                    px.fill(bg_px);
+                    CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(EDIT_OLD.load(std::sync::atomic::Ordering::Relaxed)), h, 0x0318, mem as usize, 4);
+                    for p in px.iter_mut() {
+                        *p |= 0xFF00_0000;
+                    }
+                    BitBlt(wdc, 0, 0, cr.right, cr.bottom, mem, 0, 0, SRCCOPY);
+                    SelectObject(mem, old);
+                    DeleteObject(bmp as HGDIOBJ);
+                    DeleteDC(mem);
+                } else {
+                    if !bmp.is_null() { DeleteObject(bmp as HGDIOBJ); }
+                    if !mem.is_null() { DeleteDC(mem); }
+                }
+            }
+            EndPaint(h, &ps);
+            return 0;
+        }
         if matches!(wp, 13 | 27) && matches!(m, WM_KEYDOWN | WM_CHAR) {
             if m == WM_KEYDOWN { PostMessageW(GetAncestor(h, GA_ROOT), WM_GO, wp, 0); }
             return 0;
@@ -3191,6 +3231,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let (mut tab, mut edit) = (0 as HWND, 0 as HWND);
                 if !desk() {
                     ui::dark_title(h);
+                    ui::apply_explorer_glass(h);
                     let big = LoadImageW(inst, 1 as _, IMAGE_ICON, ui::sc(32), ui::sc(32), 0);
                     let sml = LoadImageW(inst, 1 as _, IMAGE_ICON, ui::sc(16), ui::sc(16), 0);
                     if !big.is_null() { put(h, WM_SETICON, 1, big as isize); }
@@ -3290,6 +3331,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             0x0319 if !desk() && matches!((lp >> 16) & 0x7FF, 1 | 2) => { nav(h, (lp >> 16) & 0x7FF == 1); 1 }
+            WM_NCACTIVATE if !desk() => 1,
+            WM_NCPAINT if !desk() => 0,
             WM_NCCALCSIZE if wp != 0 && !desk() => {
                 if IsZoomed(h) != 0 {
                     let p = &mut *(lp as *mut NCCALCSIZE_PARAMS);
@@ -3352,6 +3395,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     16 => new_menu(h),
                     17 => sort_menu(h),
                     18 => more_menu(h),
+                    19 => ui::glass_menu(h),
                     10..=14 => {
                         let (_list, dir, paths) = selected();
                         match wp {
@@ -3406,6 +3450,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_ERASEBKGND if desk() && desk::erase(wp as _, h) => 1,
+            WM_ERASEBKGND if !desk() => {
+                if winrust_common::style::effective_ex_glass() != 0 {
+                    let mut cr: RECT = std::mem::zeroed();
+                    GetClientRect(h, &mut cr);
+                    windows_sys::Win32::Graphics::Gdi::FillRect(wp as _, &cr, GetStockObject(windows_sys::Win32::Graphics::Gdi::BLACK_BRUSH as i32) as _);
+                }
+                1
+            }
             WM_WINDOWPOSCHANGING if desk() => {
                 let wp = &mut *(lp as *mut WINDOWPOS);
                 wp.hwndInsertAfter = HWND_BOTTOM;
@@ -3493,13 +3545,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     LVN_BEGINDRAG => {
                         let (_, _, paths) = selected();
                         let paths = match real_paths(&paths) { Ok(p) => p, Err(e) => { warn(h, &e); return 0; } };
-                        drag_log(&format!("BEGINDRAG desk={} selected={}", desk(), paths.len()));
                         if !paths.is_empty() {
-    if desk() { let p = (*(lp as *const NMLISTVIEW)).ptAction; desk::drag_start((p.x, p.y)); }
+                            if desk() { let p = (*(lp as *const NMLISTVIEW)).ptAction; desk::drag_start((p.x, p.y)); }
                             let r = sh::drag(h, &paths);
-                            drag_log(&format!("drag finished: {r:?}"));
+                            if let Err(e) = &r {
+                                drag_log(&format!("ERROR drag: {e:?}"));
+                            }
                             let handled = desk() && desk::drag_end(h, list);
-                            drag_log(&format!("moved on the desktop: {handled}"));
                             if !handled { reload(h); }
                         }
                     }
@@ -3573,11 +3625,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_THUMB => {
                 let (era, row, bmp) = *Box::from_raw(wp as *mut (u32, usize, isize));
-                let (list, himl) = ST.with_borrow(|st| (st.list, st.himl));
+                let list = ST.with_borrow(|st| st.list);
                 if era == GEN.load(std::sync::atomic::Ordering::Relaxed) {
-                    let idx = ImageList_Add(himl as _, bmp as _, ptr::null_mut());
+                    let idx = ui::register_thumb_bmp(bmp as _);
                     let ok = idx >= 0 && ST.with_borrow_mut(|st| st.rows.get_mut(row).map(|r| r.thumb = idx).is_some());
-                    if ok { put(list, LVM_REDRAWITEMS, row, row as isize); }
+                    if ok { InvalidateRect(list, ptr::null(), 0); }
                 }
                 windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp as _);
                 0
@@ -3715,7 +3767,7 @@ fn main() {
             *PRELOADED_WALL.lock().unwrap_or_else(|e| e.into_inner()) = Some(wrx);
             std::thread::spawn(move || { let _ = wtx.send((wall::load(vx, vy, vw, vh), vw, vh)); });
         }
-        let bg = if desktop { windows_sys::Win32::Graphics::Gdi::GetSysColorBrush(1) as _ } else { windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(ui::pal().bg) };
+        let bg = if desktop { windows_sys::Win32::Graphics::Gdi::GetSysColorBrush(1) as _ } else if winrust_common::style::effective_ex_glass() != 0 { windows_sys::Win32::Graphics::Gdi::GetStockObject(4) as _ } else { windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(ui::pal().bg) };
         RegisterClassW(&WNDCLASSW { style: 0x0008, lpfnWndProc: Some(ui::proc), hInstance: inst, lpszClassName: w("RxChrome").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { style: 0x0003, lpfnWndProc: Some(ui::nav_proc), hInstance: inst, lpszClassName: w("RxNav").as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), ..std::mem::zeroed() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: cls.as_ptr(), hCursor: LoadCursorW(0 as _, IDC_ARROW), hIcon: LoadIconW(inst, 1 as _), hbrBackground: bg, ..std::mem::zeroed() });

@@ -1081,7 +1081,7 @@ fn start_rows() -> usize {
     let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let max_h = ((sh - bar_h() - sc(24)) as f32 / SCALE.get()).floor() as i32;
     let cap = match i18n::style::start_size() { 0 => 6, 2 => 12, _ => 9 };
-    ((max_h - 136) / 40).clamp(5, cap) as usize
+    ((max_h - 176) / 40).clamp(5, cap) as usize
 }
 
 fn max_menu_h() -> i32 {
@@ -1126,8 +1126,8 @@ fn size(k: Kind) -> (i32, i32) {
         Kind::Cal => (330, 340),
         Kind::Wifi => (360, wifi_rows().2),
         Kind::Start => {
-            let sw = match i18n::style::start_size() { 0 => 480, 2 => 640, _ => 560 };
-            (sw, 136 + start_rows() as i32 * 40)
+            let sw = match i18n::style::start_size() { 0 => 504, 2 => 680, _ => 592 };
+            (sw, 176 + start_rows() as i32 * 40)
         }
         Kind::Widgets => (380, 404),
         Kind::Desktops => (336, 114),
@@ -1288,28 +1288,33 @@ fn rects_into(k: Kind, v: &mut Vec<(RECT, Act)>) {
             let s = SCROLL.get();
             let q_empty = QUERY.with_borrow(|q| q.is_empty());
             if q_empty {
-                v.push((r(w - 114, 68, w - 22, 94), Act::StartAll));
+                v.push((r(w - 118, 72, w - 22, 98), Act::StartAll));
             }
             if !q_empty || START_ALL.get() {
-                let list_top = if q_empty { 100 } else { 74 };
-                let max_r = ((h - 68 - list_top) / 38).max(1) as usize;
-                v.extend((0..max_r).filter(|i| s + i < f.len()).map(|i| (r(16, list_top + 38 * i as i32, w - 16, list_top + 38 * (i as i32 + 1)), Act::App(s + i))));
+                let list_top = if q_empty { 108 } else { 76 };
+                let row_h = 40;
+                let max_r = ((h - 68 - list_top) / row_h).max(1) as usize;
+                v.extend((0..max_r).filter(|i| s + i < f.len()).map(|i| {
+                    let y0 = list_top + row_h * i as i32;
+                    (r(18, y0, w - 26, y0 + row_h - 4), Act::App(s + i))
+                }));
             } else {
-                let cols = 6usize;
-                let cw = (w - 44) / cols as i32;
-                let ch = 78;
-                let max_rows = ((h - 68 - 102) / ch).clamp(1, 3) as usize;
+                let cols = match i18n::style::start_size() { 0 => 5usize, 2 => 7, _ => 6 };
+                let gap = 8;
+                let cw = (w - 44 + gap) / cols as i32;
+                let ch = 84;
+                let max_rows = ((h - 70 - 108) / ch).clamp(1, 3) as usize;
                 let cap = (cols * max_rows).min(f.len());
                 for i in 0..cap {
                     let (col, row) = (i % cols, i / cols);
                     let x = 22 + col as i32 * cw;
-                    let y = 102 + row as i32 * ch;
-                    v.push((r(x, y, x + cw, y + ch), Act::App(i)));
+                    let y = 108 + row as i32 * ch;
+                    v.push((r(x, y, x + cw - gap, y + ch - gap), Act::App(i)));
                 }
             }
             v.extend((0..4u8).map(|i| {
-                let x = w - 24 - 4 * 34 + 34 * i as i32;
-                (r(x, h - 46, x + 30, h - 14), Act::Power(i))
+                let x = w - 26 - 4 * 34 + 34 * i as i32;
+                (r(x, h - 48, x + 30, h - 16), Act::Power(i))
             }));
             if let Some((idx, mx, my)) = START_CTX.with_borrow(|c| *c) {
                 let n = start_ctx_items(idx).len() as i32;
@@ -1514,7 +1519,14 @@ pub fn toggle(k: Kind) {
             side_x(w).clamp(wa.left + sc(4), (wa.right - w - sc(4)).max(wa.left + sc(4)))
         } else {
             match k {
-                Kind::Start | Kind::Desktops => wa.left + (sw - w) / 2,
+                Kind::Start => {
+                    if i18n::style::start_left() {
+                        (wa.left + sc(12)).min((wa.right - w - sc(12)).max(wa.left + sc(12)))
+                    } else {
+                        wa.left + (sw - w) / 2
+                    }
+                }
+                Kind::Desktops => wa.left + (sw - w) / 2,
                 Kind::Widgets => wa.left + sc(12),
                 Kind::Menu => MENU_X.get().clamp(wa.left + sc(12), (wa.right - w - sc(12)).max(wa.left + sc(12))),
                 _ => (wa.right - w - sc(12)).max(wa.left + sc(12)),
@@ -1543,10 +1555,15 @@ pub fn toggle(k: Kind) {
         T0.set(now_ms());
         OPENING.set(true);
         SetWindowPos(hw, null_mut(), x, fy, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        let sdc = GetDC(null_mut());
-        paint_layer(hw, k, sdc);
-        ReleaseDC(null_mut(), sdc);
-        ValidateRect(hw, null());
+        if matches!(i18n::style::bar_glass(), 1 | 2 | 4) {
+            sync_fly_glass(hw, w, h, rr(18));
+            InvalidateRect(hw, null(), 0);
+        } else {
+            let sdc = GetDC(null_mut());
+            paint_layer(hw, k, sdc);
+            ReleaseDC(null_mut(), sdc);
+            ValidateRect(hw, null());
+        }
         SetWindowPos(hw, HWND_TOPMOST, x, fy, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
         if crate::FULLSCREEN.load(Relaxed) {
             SetForegroundWindow(hw);
@@ -1981,6 +1998,63 @@ unsafe fn paint(hw: HWND, k: Kind) {
     EndPaint(hw, &ps);
 }
 
+unsafe fn sync_fly_glass(hw: HWND, w: i32, h: i32, rad: i32) {
+    thread_local! {
+        static LAST_FLY_GLASS: Cell<(isize, i32, i32, i32, u8, u8)> = const { Cell::new((0, 0, 0, -1, 255, 255)) };
+        static LAST_FLY_DWM: Cell<(isize, Option<bool>)> = const { Cell::new((0, None)) };
+    }
+    let glass = i18n::style::bar_glass();
+    let sop = i18n::style::start_opacity();
+    let use_dwm = matches!(glass, 1 | 2 | 4);
+    let hkey = hw as isize;
+    if LAST_FLY_DWM.get() != (hkey, Some(use_dwm)) {
+        LAST_FLY_DWM.set((hkey, Some(use_dwm)));
+        let ex = GetWindowLongPtrW(hw, GWL_EXSTYLE);
+        let next_ex = if use_dwm { ex & !(WS_EX_LAYERED as isize) } else { ex | (WS_EX_LAYERED as isize) };
+        SetWindowLongPtrW(hw, GWL_EXSTYLE, next_ex);
+        SetWindowPos(hw, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        crate::settings::extend_dwm_frame(hw, use_dwm);
+    }
+    match glass {
+        1 => crate::settings::set_bar_composition(hw, 3, 0),
+        2 => {
+            let a = if sop == 100 { 145u32 } else { ((sop as u32 * 210) / 100).max(24) };
+            crate::settings::set_bar_composition(hw, 4, (a << 24) | (pal().bg & 0x00FF_FFFF));
+        }
+        4 => {
+            let tint = if style().light() { 0x00F5_F7FA } else { 0x0010_1010 };
+            let a = if sop == 100 { if style().light() { 46u32 } else { 30u32 } } else { ((sop as u32 * 36) / 100).max(12) };
+            crate::settings::set_bar_composition(hw, 4, (a << 24) | tint);
+        }
+        _ => crate::settings::set_bar_composition(hw, 0, 0),
+    }
+    let use_rgn = use_dwm && rad > 0;
+    let rkey = (hkey, w, h, if use_rgn { rad } else { -1 }, glass, sop);
+    if LAST_FLY_GLASS.get() == rkey {
+        return;
+    }
+    LAST_FLY_GLASS.set(rkey);
+    if use_rgn && w > 0 && h > 0 {
+        let rgn = windows_sys::Win32::Graphics::Gdi::CreateRoundRectRgn(0, 0, w + 1, h + 1, rad * 2, rad * 2);
+        windows_sys::Win32::Graphics::Gdi::SetWindowRgn(hw, rgn, 1);
+    } else {
+        windows_sys::Win32::Graphics::Gdi::SetWindowRgn(hw, null_mut(), 1);
+    }
+}
+
+unsafe fn paint_fly_shell(cr: RECT, rad: i32, glass: u8, bg_a: u8) {
+    let fg = FRAME_G.get();
+    if glass == 4 {
+        let light = style().light();
+        let tint_c = if light { rgb(248, 250, 255) } else { rgb(16, 16, 16) };
+        let tint_a = ((bg_a as u32 * if light { 50 } else { 28 }) / 255).clamp(10, 64) as u8;
+        let _ = fg;
+        fill_a(cr, tint_c, tint_a, rad);
+        return;
+    }
+    fill_a(cr, pal().bg, bg_a, rad);
+}
+
 unsafe fn paint_layer(hw: HWND, k: Kind, wdc: HDC) {
     let mut cr: RECT = zeroed();
     GetClientRect(hw, &mut cr);
@@ -1989,11 +2063,19 @@ unsafe fn paint_layer(hw: HWND, k: Kind, wdc: HDC) {
     }
     BUSY.set(false);
     let sop = i18n::style::start_opacity();
-    let ulw = sop < 100;
-    let bg_a = if ulw { ((255 * sop as u32) / 100).max(1) as u8 } else { 255 };
-    let (dc, _, _g) = FLY_LBUF.with_borrow_mut(|b| b.begin(wdc, cr.right, cr.bottom));
+    let glass = i18n::style::bar_glass();
+    let ulw = sop < 100 || glass != 0;
+    let raw_a = if sop < 100 { ((255 * sop as u32) / 100).max(1) as u8 } else { 255 };
+    let bg_a = match glass {
+        1 => if sop == 100 { 150 } else { ((sop as u32 * 165) / 100).max(20) as u8 },
+        2 => if sop == 100 { 52 } else { ((sop as u32 * 85) / 100).max(12) as u8 },
+        3 => if sop == 100 { 68 } else { ((sop as u32 * 95) / 100).max(12) as u8 },
+        _ => raw_a,
+    };
     let rad = rr(16);
-    fill_a(cr, pal().bg, bg_a, rad);
+    sync_fly_glass(hw, cr.right, cr.bottom, rad);
+    let (dc, _, _g) = FLY_LBUF.with_borrow_mut(|b| b.begin(wdc, cr.right, cr.bottom));
+    paint_fly_shell(cr, rad, glass, bg_a);
     SetBkMode(dc, TRANSPARENT as i32);
     let fs_ = if k == Kind::Quick { quick_fit_scale() } else { SCALE.get() };
     let fs_bits = fs_.to_bits();
@@ -2681,49 +2763,45 @@ unsafe fn paint_layer(hw: HWND, k: Kind, wdc: HDC) {
         }
         Kind::Start => {
             use winrust_common::ui::icons;
-            let sr = r(24, 20, w - 24, 54);
-            if ulw {
-                let a = (bg_a / 2).max(24);
-                fill_a(sr, mix(pal().bg, pal().text, 0.08), a, sc(8));
-                stroke_a(sr, pal().text, 32, sc(8));
-            } else {
-                surface(dc, sr, card, sc(8));
-            }
-            SelectObject(dc, f_glyph);
-            text(dc, icons::SEARCH, r(32, 20, 58, 54), pal().dim, DT_CENTER);
-            SelectObject(dc, f_txt);
+            let srad = rr(14);
+            let sr = r(22, 18, w - 22, 54);
             let q = QUERY.with_borrow(|q| q.clone());
-            if q.is_empty() {
-                text(dc, "Type here to search", r(64, 20, w - 32, 54), pal().dim, DT_LEFT);
-            } else {
-                text(dc, &q, r(64, 20, w - 32, 54), if SELALL.get() { pal().accent } else { pal().text }, DT_LEFT);
-            }
-            let f = filtered();
             let q_empty = q.is_empty();
+            let search_bg_a = if ulw { (bg_a / 2).max(42) } else { 255 };
+            fill_a(sr, mix(pal().bg, pal().text, if q_empty { 0.06 } else { 0.11 }), search_bg_a, srad);
+            let f = filtered();
             let all_mode = START_ALL.get();
+            SelectObject(dc, f_txt);
+            if !q_empty {
+                if SELALL.get() {
+                    fill_a(r(34, 24, w - 34, 48), pal().accent, 65, rr(8));
+                }
+                text(dc, &q, r(36, 18, w - 36, 54), pal().text, DT_LEFT);
+            }
+
             if q_empty {
                 SelectObject(dc, f_semi);
-                text(dc, if all_mode { "All apps" } else { "Pinned" }, r(28, 68, w - 130, 94), pal().text, DT_LEFT);
-                let ab = r(w - 114, 68, w - 24, 94);
-                if ulw {
-                    let a = if hot(Act::StartAll) { (bg_a as u32 + 45).min(210) as u8 } else { (bg_a / 2).max(24) };
-                    fill_a(ab, mix(pal().bg, pal().text, if hot(Act::StartAll) { 0.14 } else { 0.08 }), a, sc(6));
-                    stroke_a(ab, pal().text, 32, sc(6));
-                } else {
-                    surface(dc, ab, card, sc(6));
-                    g(Act::StartAll, inset(ab, 1), card, mix(card, pal().text, 0.08), sc(5));
+                let title = if all_mode { "All Apps" } else { "Pinned" };
+                text(dc, title, r(26, 68, 150, 96), pal().text, DT_LEFT);
+
+                let ab = r(w - 112, 70, w - 22, 94);
+                let ab_hot = hot(Act::StartAll);
+                if ab_hot {
+                    fill_a(ab, mix(pal().bg, pal().accent, 0.22), if ulw { 170 } else { 255 }, rr(12));
                 }
                 SelectObject(dc, f_small);
-                text(dc, if all_mode { "‹ Back" } else { "All apps ›" }, ab, pal().text, DT_CENTER);
+                text(dc, if all_mode { "‹ Pinned" } else { "All apps ›" }, ab, if ab_hot { pal().text } else { pal().dim }, DT_CENTER);
             }
             if f.is_empty() {
-                SelectObject(dc, f_txt);
+                SelectObject(dc, f_semi);
                 if q_empty {
-                    text(dc, "No pinned apps yet", r(28, 118, w - 28, 146), pal().dim, DT_CENTER);
+                    text(dc, "No pinned apps yet", r(44, 136, w - 44, 164), pal().text, DT_CENTER);
                     SelectObject(dc, f_small);
-                    text(dc, "Open 'All apps ›' and right-click an app → Add to Start", r(28, 148, w - 28, 174), mix(pal().dim, pal().bg, 0.25), DT_CENTER);
+                    text(dc, "Open 'All apps ›' and right-click any app to pin it here", r(44, 166, w - 44, 192), pal().dim, DT_CENTER);
                 } else {
-                    text(dc, "No apps found", r(28, 92, w - 28, 128), pal().dim, DT_CENTER);
+                    text(dc, "No matching apps", r(44, 136, w - 44, 164), pal().text, DT_CENTER);
+                    SelectObject(dc, f_small);
+                    text(dc, "Press Esc to clear your search", r(44, 166, w - 44, 192), pal().dim, DT_CENTER);
                 }
             }
             rects_into(k, &mut rs);
@@ -2734,31 +2812,37 @@ unsafe fn paint_layer(hw: HWND, k: Kind, wdc: HDC) {
                 if age < 1.0 && !j.0.is_empty() { Some((wide(&j.0), (1.0 - age) * (1.0 - age))) } else { None }
             });
             let icon_sz = if grid_mode { sc(32) } else { icon_px() };
+            let card_rad = rr(12);
+            let row_rad = rr(10);
             for (rc, a) in &rs {
                 if let Act::App(i) = *a {
                     let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };
                     let pulse = just_info.as_ref().filter(|(jw, _)| app.1 == *jw).map_or(0.0, |(_, p)| *p);
                     let sel = i == SEL.get() && !grid_mode;
-                    if ulw {
-                        let hov = hot(*a);
-                        if pulse > 0.0 || sel || hov {
-                            BUSY.set(BUSY.get() || pulse > 0.0);
-                            let base_a = ((255 * sop as u32) / 100 + if sel || hov { 55 } else { 30 }).min(230) as u8;
-                            let col = if pulse > 0.0 {
-                                mix(pal().bg, pal().accent, 0.45 * pulse)
-                            } else if sel {
-                                mix(pal().hover, pal().accent, if hov { 0.22 } else { 0.14 })
+                    let hov = hot(*a);
+                    if pulse > 0.0 {
+                        BUSY.set(true);
+                    }
+                    if grid_mode {
+                        if pulse > 0.0 || hov {
+                            let card_col = if pulse > 0.0 {
+                                mix(pal().bg, pal().accent, 0.36 * pulse)
                             } else {
-                                mix(pal().bg, pal().text, 0.14)
+                                mix(pal().bg, pal().text, 0.13)
                             };
-                            fill_a(*rc, col, base_a, sc(6));
+                            let card_a = if ulw { ((bg_a as u32) + 60).clamp(115, 225) as u8 } else { 255 };
+                            fill_a(*rc, card_col, card_a, card_rad);
                         }
-                    } else {
-                        if pulse > 0.0 || sel {
-                            BUSY.set(BUSY.get() || pulse > 0.0);
-                            fill(dc, *rc, mix(if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, pal().accent, 0.45 * pulse), sc(6));
-                        }
-                        g(*a, *rc, if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, if sel { mix(pal().hover, pal().accent, 0.18) } else { pal().hover }, sc(6));
+                    } else if pulse > 0.0 || sel || hov {
+                        let row_col = if pulse > 0.0 {
+                            mix(pal().bg, pal().accent, 0.40 * pulse)
+                        } else if sel {
+                            mix(pal().bg, pal().accent, if hov { 0.24 } else { 0.16 })
+                        } else {
+                            mix(pal().bg, pal().text, 0.09)
+                        };
+                        let row_a = if ulw { ((bg_a as u32) + 55).clamp(95, 230) as u8 } else { 255 };
+                        fill_a(*rc, row_col, row_a, row_rad);
                     }
                     let ic = ICONS.with_borrow_mut(|m| {
                         let key = (app.1.clone(), icon_sz);
@@ -2772,29 +2856,43 @@ unsafe fn paint_layer(hw: HWND, k: Kind, wdc: HDC) {
                         }
                     });
                     if grid_mode {
+                        let cx = (rc.left + rc.right) / 2;
                         if !ic.is_null() {
-                            draw_icon(dc, (rc.left + rc.right - icon_sz) / 2, rc.top + sc(10), icon_sz, ic);
+                            draw_icon(dc, cx - icon_sz / 2, rc.top + sc(13), icon_sz, ic);
                         }
                         SelectObject(dc, f_small);
-                        text(dc, &app.0, RECT { left: rc.left + sc(4), top: rc.top + sc(48), right: rc.right - sc(4), bottom: rc.bottom - sc(4) }, pal().text, DT_CENTER);
+                        text(dc, &app.0, RECT { left: rc.left + sc(5), top: rc.top + sc(52), right: rc.right - sc(5), bottom: rc.bottom - sc(4) }, pal().text, DT_CENTER);
                     } else {
                         if sel {
-                            fill(dc, RECT { left: rc.left, top: rc.top + sc(9), right: rc.left + sc(3), bottom: rc.bottom - sc(9) }, pal().accent, sc(3));
+                            fill_a(RECT { left: rc.left + sc(2), top: rc.top + sc(8), right: rc.left + sc(5), bottom: rc.bottom - sc(8) }, pal().accent, 255, sc(3));
                         }
                         if !ic.is_null() {
-                            draw_icon(dc, rc.left + sc(13), (rc.top + rc.bottom - icon_sz) / 2, icon_sz, ic);
+                            draw_icon(dc, rc.left + sc(12), (rc.top + rc.bottom - icon_sz) / 2, icon_sz, ic);
                         }
-                        let store = wstr_of(&app.1).starts_with("shell:");
                         SelectObject(dc, f_txt);
-                        text(dc, &app.0, RECT { left: rc.left + sc(52), top: rc.top, right: rc.right - sc(110), bottom: rc.bottom }, pal().text, DT_LEFT);
-                        SelectObject(dc, f_small);
-                        let kind = if sel && !q.is_empty() { "Enter ↵" } else if store { "App" } else { "" };
-                        text(dc, kind, RECT { left: rc.right - sc(110), top: rc.top, right: rc.right - sc(14), bottom: rc.bottom }, pal().dim, DT_RIGHT);
+                        text(dc, &app.0, RECT { left: rc.left + sc(42), top: rc.top, right: rc.right - sc(72), bottom: rc.bottom }, pal().text, DT_LEFT);
+                        if sel && !q_empty {
+                            SelectObject(dc, f_small);
+                            text(dc, "Open ↵", RECT { left: rc.right - sc(70), top: rc.top, right: rc.right - sc(12), bottom: rc.bottom }, pal().accent, DT_RIGHT);
+                        }
                     }
                 }
             }
+            if !grid_mode {
+                let list_top = sc(if q_empty { 108 } else { 76 });
+                let list_bot = sc(h - 68);
+                let row_h = sc(40).max(1);
+                let max_r = ((list_bot - list_top) / row_h).max(1) as usize;
+                if f.len() > max_r {
+                    let vis_h = (list_bot - list_top).max(1);
+                    let th = ((vis_h as f32 * max_r as f32 / f.len() as f32) as i32).clamp(sc(20), vis_h);
+                    let max_s = (f.len() - max_r) as f32;
+                    let ty = list_top + ((vis_h - th) as f32 * (SCROLL.get() as f32 / max_s).clamp(0.0, 1.0)) as i32;
+                    fill_a(RECT { left: sc(w - 14), top: ty, right: sc(w - 10), bottom: ty + th }, pal().text, 85, sc(2));
+                }
+            }
             drop(apps);
-            let av = r(24, h - 46, 54, h - 16);
+            let av = r(24, h - 49, 58, h - 15);
             let fg_av = FRAME_G.get();
             let av_bmp = user_avatar();
             if !fg_av.is_null() && !av_bmp.is_null() {
@@ -2835,29 +2933,30 @@ unsafe fn paint_layer(hw: HWND, k: Kind, wdc: HDC) {
                     }
                 }
             } else {
-                fill(dc, av, mix(card, pal().accent, 0.2), sc(30));
+                fill_a(av, mix(card, pal().accent, 0.25), if ulw { 200 } else { 255 }, rr(17));
                 SelectObject(dc, f_glyph);
                 text(dc, icons::USER, av, pal().text, DT_CENTER);
             }
-            SelectObject(dc, f_small);
             let note = NOTE.with_borrow(|n| n.clone());
-            let hint = match CONFIRM.get() {
-                2 => "Click again to restart".to_string(),
-                3 => "Click again to shut down".to_string(),
-                _ if !note.is_empty() => note,
-                _ => user_display_name(),
+            let sub_info = match CONFIRM.get() {
+                2 => Some(("Click again to restart".to_string(), BAD)),
+                3 => Some(("Click again to shut down".to_string(), BAD)),
+                _ if !note.is_empty() => Some((note, pal().accent)),
+                _ => None,
             };
-            text(dc, &hint, r(62, h - 50, w - 156, h - 12), pal().text, DT_LEFT);
+            SelectObject(dc, f_semi);
+            if let Some((hint, h_col)) = sub_info {
+                text(dc, &user_display_name(), r(68, h - 50, w - 178, h - 30), pal().text, DT_LEFT);
+                SelectObject(dc, f_small);
+                text(dc, &hint, r(68, h - 31, w - 178, h - 14), h_col, DT_LEFT);
+            } else {
+                text(dc, &user_display_name(), r(68, h - 49, w - 178, h - 15), pal().text, DT_LEFT);
+            }
             for (rc, a) in &rs {
                 if let Act::Power(p) = *a {
                     let armed = CONFIRM.get() == p as i32;
-                    if ulw {
-                        if armed || hot(*a) {
-                            let pa = ((bg_a as u32) + 55).min(240) as u8;
-                            fill_a(*rc, if armed { BAD } else { mix(pal().bg, pal().text, 0.14) }, pa, sc(6));
-                        }
-                    } else {
-                        glow(dc, armed || hot(*a), *rc, if armed { BAD } else { pal().hover }, sc(6));
+                    if armed || hot(*a) {
+                        fill_a(*rc, if armed { BAD } else { mix(pal().bg, pal().text, 0.16) }, if ulw { 220 } else { 255 }, rr(12));
                     }
                     SelectObject(dc, f_glyph);
                     text(dc, [icons::LOCK, icons::SLEEP, icons::RESTART, icons::POWER][p as usize], *rc, if armed { rgb(255, 255, 255) } else { pal().text }, DT_CENTER);
@@ -2866,13 +2965,15 @@ unsafe fn paint_layer(hw: HWND, k: Kind, wdc: HDC) {
             if let Some((idx, mx, my)) = START_CTX.with_borrow(|c| *c) {
                 let items = start_ctx_items(idx);
                 let mr = RECT { left: mx, top: my, right: mx + sc(220), bottom: my + sc(12 + 32 * items.len() as i32) };
-                fill(dc, RECT { left: mr.left - 1, top: mr.top + sc(2), right: mr.right + 1, bottom: mr.bottom + sc(4) }, mix(pal().bg, 0, if style().light() { 0.12 } else { 0.5 }), sc(10));
-                surface(dc, mr, card, sc(8));
+                fill_a(RECT { left: mr.left - sc(2), top: mr.top + sc(2), right: mr.right + sc(2), bottom: mr.bottom + sc(5) }, rgb(0, 0, 0), 90, rr(12));
+                fill_a(mr, card, if ulw { 242 } else { 255 }, rr(10));
                 for (j, (glyph, label, _)) in items.iter().enumerate() {
                     let ir = RECT { left: mx + sc(4), top: my + sc(6 + 32 * j as i32), right: mx + sc(216), bottom: my + sc(6 + 32 * (j as i32 + 1)) };
-                    g(Act::StartCtx(j as u8), ir, card, mix(card, pal().text, 0.08), sc(6));
+                    if hot(Act::StartCtx(j as u8)) {
+                        fill_a(ir, mix(card, pal().accent, 0.22), 235, rr(7));
+                    }
                     SelectObject(dc, f_glyph);
-                    text(dc, glyph, RECT { left: ir.left + sc(6), right: ir.left + sc(28), ..ir }, pal().dim, DT_CENTER);
+                    text(dc, glyph, RECT { left: ir.left + sc(6), right: ir.left + sc(28), ..ir }, pal().accent, DT_CENTER);
                     SelectObject(dc, f_txt);
                     text(dc, label, RECT { left: ir.left + sc(32), right: ir.right - sc(8), ..ir }, pal().text, DT_LEFT);
                 }
@@ -2882,7 +2983,30 @@ unsafe fn paint_layer(hw: HWND, k: Kind, wdc: HDC) {
 
     PAINT_RECTS.set(rs);
     SelectObject(dc, of);
-    LayeredBuf::present(hw, cr.right, cr.bottom, dc);
+    if matches!(glass, 1 | 2 | 4) {
+        let fg = FRAME_G.replace(null_mut());
+        if !fg.is_null() {
+            GdipResetClip(fg);
+        }
+        FRAME_BITS.set((null_mut(), 0, 0));
+        GdiFlush();
+        FillRect(wdc, &cr, GetStockObject(BLACK_BRUSH as i32) as HBRUSH);
+        GdiAlphaBlend(
+            wdc,
+            0,
+            0,
+            cr.right,
+            cr.bottom,
+            dc,
+            0,
+            0,
+            cr.right,
+            cr.bottom,
+            BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 },
+        );
+    } else {
+        LayeredBuf::present(hw, cr.right, cr.bottom, dc);
+    }
     if BUSY.get() {
         SetTimer(hw, 2, 16, None);
     } else {

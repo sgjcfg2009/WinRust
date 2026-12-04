@@ -171,6 +171,10 @@ unsafe extern "system" fn hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 pub fn run() -> i32 {
+    let has_topbar = std::env::current_exe().ok().is_some_and(|e| e.with_file_name("topbar.exe").exists());
+    while has_topbar || unsafe { !FindWindowW(TOPBAR.as_ptr(), std::ptr::null()).is_null() } {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
     let _ = worker();
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(

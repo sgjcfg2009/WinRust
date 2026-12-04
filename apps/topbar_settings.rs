@@ -5,13 +5,14 @@ thread_local! {
     static SET_OPENING: Cell<bool> = const { Cell::new(false) };
     static SET_T0: Cell<u64> = const { Cell::new(0) };
     static SET_HOT: Cell<i32> = const { Cell::new(-1) };
+    static SET_DRAG: Cell<Option<i32>> = const { Cell::new(None) };
     static SET_RESET: Cell<bool> = const { Cell::new(false) };
     static SET_LBUF: RefCell<LayeredBuf> = const { RefCell::new(LayeredBuf::new()) };
     static SET_FONTS: Cell<(u32, [HFONT; 4])> = const { Cell::new((0, [null_mut(); 4])) };
 }
 
 const SW: i32 = 544;
-const SH: i32 = 216;
+const SH: i32 = 296;
 
 pub(crate) unsafe fn style_menu() {
     let cur = SET_HWND.get();
@@ -39,9 +40,9 @@ pub(crate) unsafe fn style_menu() {
     SET_HWND.set(hw);
     SET_T0.set(now_ms());
     SET_OPENING.set(true);
+    set_paint(hw);
     SetWindowPos(hw, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
     force_fg(hw);
-    SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SET_OPENING.set(false);
 }
 
@@ -58,18 +59,15 @@ fn sr(l: i32, t: i32, r_: i32, b: i32, s: f32) -> RECT {
 }
 
 const POS_IDS: i32 = 10;
+const BSTYLE_IDS: i32 = 15;
 const BSIZE_IDS: i32 = 20;
-const BOP_IDS: i32 = 30;
+const BOP_SLIDER: i32 = 30;
 const SSIZE_IDS: i32 = 40;
-const SOP_IDS: i32 = 50;
+const SOP_SLIDER: i32 = 50;
 const BEH_IDS: i32 = 60;
+const BGLASS_IDS: i32 = 70;
 const ACT_COLORS: i32 = 90;
 const ACT_RESET: i32 = 91;
-
-const BAR_OPS: [u8; 7] = [100, 85, 70, 50, 30, 15, 0];
-const BAR_OP_LBLS: [&str; 7] = ["100%", "85%", "70%", "50%", "30%", "15%", "0%"];
-const START_OPS: [u8; 5] = [100, 85, 70, 50, 30];
-const START_OP_LBLS: [&str; 5] = ["100%", "85%", "70%", "50%", "30%"];
 
 fn for_each_set_item(s: f32, mut f: impl FnMut(RECT, i32, &'static str, bool, bool)) {
     use i18n::style::{self as st, Side};
@@ -77,45 +75,52 @@ fn for_each_set_item(s: f32, mut f: impl FnMut(RECT, i32, &'static str, bool, bo
     let armed = SET_RESET.get();
     f(sr(SW - 82, 10, SW - 14, 34, s), ACT_RESET, if armed { "Confirm?" } else { "Reset" }, armed, true);
 
+    let bar_styles = ["Classic", "Float"];
+    let cur_bstyle = st::bar_style();
+    for (k, &lbl) in bar_styles.iter().enumerate() {
+        let x = 108 + k as i32 * 96;
+        f(sr(x, 54, x + 90, 80, s), BSTYLE_IDS + k as i32, lbl, cur_bstyle == k as u8, false);
+    }
+
+    let glass_lbls = ["Default", "Blur", "Acrylic", "Clear", "Liquid"];
+    let cur_glass = st::bar_glass();
+    for (k, &lbl) in glass_lbls.iter().enumerate() {
+        let x = 108 + k as i32 * 85;
+        f(sr(x, 94, x + 80, 120, s), BGLASS_IDS + k as i32, lbl, cur_glass == k as u8, false);
+    }
+
     let pos_lbls = ["Bottom", "Left", "Right"];
     let sides = [Side::Bottom, Side::Left, Side::Right];
     let cur_side = st::side();
     for (k, &lbl) in pos_lbls.iter().enumerate() {
         let x = 108 + k as i32 * 64;
-        f(sr(x, 54, x + 60, 80, s), POS_IDS + k as i32, lbl, cur_side == sides[k], false);
+        f(sr(x, 134, x + 60, 160, s), POS_IDS + k as i32, lbl, cur_side == sides[k], false);
     }
     let sz_lbls = ["S", "M", "L"];
     let cur_bsz = st::bar_size();
     for (k, &lbl) in sz_lbls.iter().enumerate() {
         let x = 382 + k as i32 * 50;
-        f(sr(x, 54, x + 46, 80, s), BSIZE_IDS + k as i32, lbl, cur_bsz == k as u8, false);
+        f(sr(x, 134, x + 46, 160, s), BSIZE_IDS + k as i32, lbl, cur_bsz == k as u8, false);
     }
 
-    let cur_bop = st::bar_opacity();
-    for (k, (&op, &lbl)) in BAR_OPS.iter().zip(&BAR_OP_LBLS).enumerate() {
-        let x = 108 + k as i32 * 60;
-        f(sr(x, 94, x + 56, 120, s), BOP_IDS + k as i32, lbl, cur_bop == op, false);
-    }
+    f(sr(108, 174, SW - 64, 200, s), BOP_SLIDER, "", false, false);
 
     let cur_ssz = st::start_size();
     for (k, &lbl) in sz_lbls.iter().enumerate() {
         let x = 108 + k as i32 * 44;
-        f(sr(x, 134, x + 40, 160, s), SSIZE_IDS + k as i32, lbl, cur_ssz == k as u8, false);
+        f(sr(x, 214, x + 40, 240, s), SSIZE_IDS + k as i32, lbl, cur_ssz == k as u8, false);
     }
-    let cur_sop = st::start_opacity();
-    for (k, (&op, &lbl)) in START_OPS.iter().zip(&START_OP_LBLS).enumerate() {
-        let x = 304 + k as i32 * 46;
-        f(sr(x, 134, x + 42, 160, s), SOP_IDS + k as i32, lbl, cur_sop == op, false);
-    }
+    f(sr(304, 214, SW - 64, 240, s), SOP_SLIDER, "", false, false);
 
     let behs = [
         ("Auto-hide", st::autohide()),
         ("Align left", st::align_left()),
-        ("Alt+Tab monitor", st::alttab_per_monitor()),
+        ("Start left", st::start_left()),
+        ("Alt+Tab mon", st::alttab_per_monitor()),
     ];
     for (k, (lbl, on)) in behs.iter().enumerate() {
-        let x = 108 + k as i32 * 142;
-        f(sr(x, 174, x + 136, 200, s), BEH_IDS + k as i32, lbl, *on, false);
+        let x = 108 + k as i32 * 107;
+        f(sr(x, 254, x + 102, 280, s), BEH_IDS + k as i32, lbl, *on, false);
     }
 }
 
@@ -170,12 +175,14 @@ unsafe fn set_paint(hw: HWND) {
 
     SelectObject(dc, f_lbl);
     let labels = [
-        (sr(14, 54, 104, 80, s), "Position"),
-        (sr(318, 54, 378, 80, s), "Size"),
-        (sr(14, 94, 104, 120, s), "Bar opacity"),
-        (sr(14, 134, 104, 160, s), "Start menu"),
-        (sr(248, 134, 300, 160, s), "Opacity"),
-        (sr(14, 174, 104, 200, s), "Behavior"),
+        (sr(14, 54, 104, 80, s), "Style"),
+        (sr(14, 94, 104, 120, s), "Glass"),
+        (sr(14, 134, 104, 160, s), "Position"),
+        (sr(318, 134, 378, 160, s), "Size"),
+        (sr(14, 174, 104, 200, s), "Bar opacity"),
+        (sr(14, 214, 104, 240, s), "Start menu"),
+        (sr(248, 214, 300, 240, s), "Opacity"),
+        (sr(14, 254, 104, 280, s), "Behavior"),
     ];
     for (rc, lbl) in labels {
         text(dc, lbl, rc, pal().dim, DT_LEFT);
@@ -186,6 +193,23 @@ unsafe fn set_paint(hw: HWND) {
     let card = i18n::style::card();
     let card_border = mix(card, pal().text, 0.12);
     for_each_set_item(s, |rc, id, lbl, active, danger| {
+        if id == BOP_SLIDER || id == SOP_SLIDER {
+            let (val, min_v) = if id == BOP_SLIDER { (i18n::style::bar_opacity(), 0) } else { (i18n::style::start_opacity(), 15) };
+            let t = ((val as i32 - min_v) as f32 / (100 - min_v) as f32).clamp(0.0, 1.0);
+            let pad = (8.0 * s).round() as i32;
+            let tx0 = rc.left + pad;
+            let tx1 = (rc.right - pad).max(tx0 + 1);
+            let ty = (rc.top + rc.bottom) / 2;
+            let th = (3.0 * s).round().max(2.0) as i32;
+            let kx = tx0 + ((tx1 - tx0) as f32 * t).round() as i32;
+            let kr = (6.5 * s).round().max(4.0) as i32;
+            fill(dc, RECT { left: tx0, top: ty - th / 2, right: tx1, bottom: ty + th - th / 2 }, mix(card, pal().text, 0.16), th);
+            fill(dc, RECT { left: tx0, top: ty - th / 2, right: kx.max(tx0 + 1), bottom: ty + th - th / 2 }, pal().accent, th);
+            fill(dc, RECT { left: kx - kr, top: ty - kr, right: kx + kr, bottom: ty + kr }, pal().accent, kr * 2);
+            SelectObject(dc, f_lbl);
+            text(dc, &format!("{val}%"), RECT { left: rc.right + (6.0 * s).round() as i32, top: rc.top, right: sr(SW - 14, 0, SW, 0, s).left, bottom: rc.bottom }, pal().text, DT_RIGHT);
+            return;
+        }
         let is_hot = hot == id;
         let bg = if active {
             if danger { BAD } else { pal().accent }
@@ -214,18 +238,28 @@ unsafe fn set_paint(hw: HWND) {
     LayeredBuf::present(hw, cr.right, cr.bottom, dc);
 }
 
+unsafe fn apply_slider(hw: HWND, s: f32, id: i32, x: i32) {
+    let r = if id == BOP_SLIDER { sr(108, 174, SW - 64, 200, s) } else { sr(304, 214, SW - 64, 240, s) };
+    let pad = (8.0 * s).round() as i32;
+    let tx0 = r.left + pad;
+    let tx1 = (r.right - pad).max(tx0 + 1);
+    let t = ((x - tx0) as f32 / (tx1 - tx0) as f32).clamp(0.0, 1.0);
+    if id == BOP_SLIDER {
+        i18n::style::set_bar_opacity((t * 100.0).round() as u8);
+    } else {
+        i18n::style::set_start_opacity((15.0 + t * 85.0).round() as u8);
+    }
+    relook(false);
+    InvalidateRect(hw, null(), 0);
+}
+
 unsafe extern "system" fn set_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     use i18n::style::{self as st, Side};
     match msg {
         WM_PAINT => set_paint(hw),
         WM_ERASEBKGND => return 1,
         WM_ACTIVATE if wp & 0xffff == 0 => {
-            if SET_OPENING.get() {
-                return 0;
-            }
-            if now_ms().saturating_sub(SET_T0.get()) < 150 {
-                SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                force_fg(hw);
+            if SET_OPENING.get() || now_ms().saturating_sub(SET_T0.get()) < 250 {
                 return 0;
             }
             SET_HWND.set(null_mut());
@@ -240,9 +274,18 @@ unsafe extern "system" fn set_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             GetClientRect(hw, &mut cr);
             let s = sscale(cr.right, cr.bottom);
             let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
+            if let Some(id) = SET_DRAG.get() {
+                apply_slider(hw, s, id, x);
+                return 0;
+            }
             let h = set_hit(s, x, y).unwrap_or(-1);
             if SET_HOT.replace(h) != h {
                 InvalidateRect(hw, null(), 0);
+            }
+        }
+        WM_LBUTTONUP => {
+            if SET_DRAG.take().is_some() {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
             }
         }
         WM_LBUTTONDOWN => {
@@ -251,8 +294,23 @@ unsafe extern "system" fn set_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             let s = sscale(cr.right, cr.bottom);
             let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
             if let Some(id) = set_hit(s, x, y) {
+                if id == BOP_SLIDER || id == SOP_SLIDER {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(hw);
+                    SET_DRAG.set(Some(id));
+                    SET_RESET.set(false);
+                    apply_slider(hw, s, id, x);
+                    return 0;
+                }
                 let mut moved = false;
                 match id {
+                    x if (BSTYLE_IDS..BSTYLE_IDS + 2).contains(&x) => {
+                        st::set_bar_style((x - BSTYLE_IDS) as u8);
+                        moved = true;
+                    }
+                    x if (BGLASS_IDS..BGLASS_IDS + 5).contains(&x) => {
+                        st::set_bar_glass((x - BGLASS_IDS) as u8);
+                        PostMessageW(HWND_BROADCAST, st::msg(), 0, 0);
+                    }
                     x if (POS_IDS..POS_IDS + 3).contains(&x) => {
                         st::set_side([Side::Bottom, Side::Left, Side::Right][(x - POS_IDS) as usize]);
                         moved = true;
@@ -261,14 +319,8 @@ unsafe extern "system" fn set_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         st::set_bar_size((x - BSIZE_IDS) as u8);
                         moved = true;
                     }
-                    x if (BOP_IDS..BOP_IDS + 7).contains(&x) => {
-                        st::set_bar_opacity(BAR_OPS[(x - BOP_IDS) as usize]);
-                    }
                     x if (SSIZE_IDS..SSIZE_IDS + 3).contains(&x) => {
                         st::set_start_size((x - SSIZE_IDS) as u8);
-                    }
-                    x if (SOP_IDS..SOP_IDS + 5).contains(&x) => {
-                        st::set_start_opacity(START_OPS[(x - SOP_IDS) as usize]);
                     }
                     x if x == BEH_IDS => {
                         st::set_autohide(!st::autohide());
@@ -278,6 +330,9 @@ unsafe extern "system" fn set_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         st::set_align_left(!st::align_left());
                     }
                     x if x == BEH_IDS + 2 => {
+                        st::set_start_left(!st::start_left());
+                    }
+                    x if x == BEH_IDS + 3 => {
                         st::set_alttab_per_monitor(!st::alttab_per_monitor());
                     }
                     ACT_COLORS => {
@@ -330,21 +385,128 @@ pub(crate) unsafe fn relook(moved: bool) {
     InvalidateRect(bar, null(), 0);
 }
 
+pub(crate) unsafe fn set_bar_composition(hwnd: HWND, state: u32, gradient_color: u32) {
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: i32,
+    }
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut std::ffi::c_void,
+        cb_data: usize,
+    }
+    type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+    static FN: std::sync::OnceLock<Option<SetWcaFn>> = std::sync::OnceLock::new();
+    let f = *FN.get_or_init(|| {
+        let u32_mod = GetModuleHandleW(wide("user32.dll").as_ptr());
+        if u32_mod.is_null() {
+            return None;
+        }
+        let p = windows_sys::Win32::System::LibraryLoader::GetProcAddress(u32_mod, b"SetWindowCompositionAttribute\0".as_ptr());
+        p.map(|addr| std::mem::transmute::<_, SetWcaFn>(addr))
+    });
+    if let Some(set_wca) = f {
+        let mut pol = AccentPolicy {
+            accent_state: state,
+            accent_flags: if state == 4 { 2 } else { 0 },
+            gradient_color,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: 19,
+            pv_data: &mut pol as *mut AccentPolicy as *mut std::ffi::c_void,
+            cb_data: size_of::<AccentPolicy>(),
+        };
+        set_wca(hwnd, &mut data);
+    }
+}
+
+pub(crate) unsafe fn sync_bar_rgn(hwnd: HWND) {
+    thread_local! {
+        static LAST_RGN: Cell<(i32, i32, i32)> = const { Cell::new((0, 0, -1)) };
+    }
+    let glass = i18n::style::bar_glass();
+    let use_rgn = matches!(glass, 1 | 2 | 4) && (dock() || float_bar());
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let rad = if !use_rgn {
+        0
+    } else if dock() {
+        cr.bottom
+    } else {
+        sc(14) * 2
+    };
+    let key = (cr.right, cr.bottom, if use_rgn { rad } else { -1 });
+    if LAST_RGN.get() == key {
+        return;
+    }
+    LAST_RGN.set(key);
+    if use_rgn && cr.right > 0 && cr.bottom > 0 {
+        let rgn = windows_sys::Win32::Graphics::Gdi::CreateRoundRectRgn(0, 0, cr.right + 1, cr.bottom + 1, rad, rad);
+        windows_sys::Win32::Graphics::Gdi::SetWindowRgn(hwnd, rgn, 1);
+    } else {
+        windows_sys::Win32::Graphics::Gdi::SetWindowRgn(hwnd, null_mut(), 1);
+    }
+}
+
+pub(crate) unsafe fn extend_dwm_frame(hwnd: HWND, enable: bool) {
+    let m = if enable {
+        windows_sys::Win32::UI::Controls::MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }
+    } else {
+        windows_sys::Win32::UI::Controls::MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 }
+    };
+    let _ = windows_sys::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(hwnd, &m);
+    let no_border: u32 = 0xFFFF_FFFE;
+    let _ = windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+        hwnd,
+        34,
+        &no_border as *const _ as *const std::ffi::c_void,
+        size_of::<u32>() as u32,
+    );
+}
+
 pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
     thread_local! {
-        static LAST_BAR_ULW: Cell<Option<bool>> = const { Cell::new(None) };
+        static LAST_MODE: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
     }
     let op = i18n::style::bar_opacity();
-    let want_ulw = op < 100 || dock();
-    if LAST_BAR_ULW.get() == Some(!want_ulw) {
+    let glass = i18n::style::bar_glass();
+    let use_dwm = matches!(glass, 1 | 2 | 4);
+    let want_layered = !use_dwm;
+    let want_ulw = want_layered && (op < 100 || dock() || float_bar() || glass == 3);
+    if LAST_MODE.get() != Some((want_layered, want_ulw)) {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
+        if want_layered {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
+        } else {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+        }
+        SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
-    LAST_BAR_ULW.set(Some(want_ulw));
-    if !want_ulw {
+    LAST_MODE.set(Some((want_layered, want_ulw)));
+    if want_layered && !want_ulw {
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
     }
+    extend_dwm_frame(hwnd, use_dwm);
+    match glass {
+        1 => set_bar_composition(hwnd, 3, 0),
+        2 => {
+            let a = if op == 100 { 136u32 } else { ((op as u32 * 190) / 100).max(24) };
+            set_bar_composition(hwnd, 4, (a << 24) | (pal().bg & 0x00FF_FFFF));
+        }
+        4 => {
+            let tint = if style().light() { 0x00F5_F7FA } else { 0x0009_0909 };
+            let a = if op == 100 { if style().light() { 40u32 } else { 20u32 } } else { ((op as u32 * 28) / 100).max(10) };
+            set_bar_composition(hwnd, 4, (a << 24) | tint);
+        }
+        _ => set_bar_composition(hwnd, 0, 0),
+    }
+    sync_bar_rgn(hwnd);
 }
 
 pub(crate) unsafe fn colors_page() {
