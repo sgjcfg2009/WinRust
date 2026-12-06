@@ -851,6 +851,24 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
+    fn copy_raw(&mut self, name: &str, time: (u16, u16), method: u16, crc: u32, csize: u64, usize_: u64, src: &mut dyn Read) -> io::Result<()> {
+        let offset = self.pos;
+        let mut h = std::mem::take(&mut self.hdr);
+        h.clear();
+        local_header(&mut h, name, time, method, crc, csize.min(U32_MAX) as u32, usize_.min(U32_MAX) as u32, false);
+        let r = self.put(&h);
+        self.hdr = h;
+        r?;
+        let mut buf = [0u8; 1 << 16];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 { break; }
+            self.put(&buf[..n])?;
+        }
+        self.cd.push(Cd { name: name.to_string(), time, method, crc, csize, usize: usize_, offset, dir: false });
+        Ok(())
+    }
+
     pub fn add_stream(&mut self, name: String, path: &Path, mut done: impl FnMut(u64) -> bool) -> io::Result<()> {
         let time = dos_time(path);
         let mut f = fs::File::open(path)?;
@@ -1250,6 +1268,47 @@ pub fn extract_some(archive: &Path, names: &[String], out: &Path) -> Result<(), 
         })
     };
     extract_where(archive, out, pick, |_| {}, |_| true)
+}
+
+pub fn remove_entries(archive: &Path, names: &[String]) -> Result<(), String> {
+    let mut f = fs::File::open(archive).map_err(|e| e.to_string())?;
+    let entries = central_directory(&mut f).map_err(|e| e.to_string())?;
+    let drop_entry = |n: &str| {
+        let n = n.replace('\\', "/");
+        let n = n.trim_matches('/');
+        names.iter().any(|sel| {
+            let sel = sel.trim_matches('/');
+            n == sel || n.starts_with(&format!("{sel}/"))
+        })
+    };
+    let tmp = archive.with_extension(format!("zip.tmp.{}", std::process::id()));
+    {
+        let out_f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut w = Writer::new(BufWriter::with_capacity(1 << 20, out_f));
+        for e in entries {
+            if drop_entry(&e.name) {
+                continue;
+            }
+            if e.name.ends_with('/') || e.name.ends_with('\\') {
+                w.add_dir(&e.name, e.time).map_err(|x| x.to_string())?;
+                continue;
+            }
+            let lh = read_at(&mut f, e.offset, 30).map_err(|x| x.to_string())?;
+            if u32_at(&lh, 0) != 0x0403_4b50 {
+                return Err(format!("{}: broken local header", e.name));
+            }
+            let data_pos = e.offset + 30 + u16_at(&lh, 26) as u64 + u16_at(&lh, 28) as u64;
+            f.seek(SeekFrom::Start(data_pos)).map_err(|x| x.to_string())?;
+            w.copy_raw(&e.name, e.time, e.method, e.crc, e.csize, e.usize, &mut (&mut f).take(e.csize)).map_err(|x| x.to_string())?;
+        }
+        w.finish().map_err(|x| x.to_string())?;
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, archive) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 fn extract_where(archive: &Path, out: &Path, pick: impl Fn(&str) -> Option<String>, total: impl FnOnce(u64), mut step: impl FnMut(u64) -> bool) -> Result<(), String> {

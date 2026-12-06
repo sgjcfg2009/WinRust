@@ -3859,6 +3859,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WIN_START => {
+            REVEAL_UNTIL.set(now_ms() + 800);
             UI_GUARD.set(true);
             fly::toggle(fly::Kind::Start);
             UI_GUARD.set(false);
@@ -3867,12 +3868,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
         WIN_X => {
+            REVEAL_UNTIL.set(now_ms() + 800);
             UI_GUARD.set(true);
             start_menu();
             UI_GUARD.set(false);
             fs_update(hwnd);
         }
         WIN_TAB => {
+            REVEAL_UNTIL.set(now_ms() + 800);
             UI_GUARD.set(true);
             if wp == 0 { fly::toggle(fly::Kind::Desktops); } else { vdesk_action((wp - 1) as u8); }
             UI_GUARD.set(false);
@@ -3999,7 +4002,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 InvalidateRect(hwnd, null(), 0);
             }
         }
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+            REVEAL_UNTIL.set(now_ms() + 800);
             let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
             hide_tip(hwnd);
             thumbs::hide_preview();

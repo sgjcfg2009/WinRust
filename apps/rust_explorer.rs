@@ -156,6 +156,7 @@ thread_local! {
     static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } });
     static UNDO: RefCell<Vec<UndoOp>> = const { RefCell::new(Vec::new()) };
     static PENDING_PICK: RefCell<Option<String>> = const { RefCell::new(None) };
+    static PENDING_ZIP_CUT: RefCell<Option<(PathBuf, Vec<String>, Vec<PathBuf>)>> = const { RefCell::new(None) };
 }
 static SORT_COL: AtomicUsize = AtomicUsize::new(0);
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
@@ -286,8 +287,14 @@ fn properties_many(h: HWND, paths: &[PathBuf]) {
 }
 
 pub fn is_cut_row(dir: &Path, name: &str) -> bool {
-    if !sh::has_cut() || dir == Path::new(THIS_PC_KEY) || zipx::split_zip(dir).is_some() {
+    if !sh::has_cut() || dir == Path::new(THIS_PC_KEY) {
         return false;
+    }
+    if let Some((arc, inner)) = zipx::split_zip(dir) {
+        let full = if inner.is_empty() { name.to_string() } else { format!("{}/{}", inner.trim_matches('/'), name) };
+        return PENDING_ZIP_CUT.with_borrow(|c| {
+            c.as_ref().is_some_and(|(ca, names, _)| norm_dir_str(ca) == norm_dir_str(&arc) && names.iter().any(|n| n.trim_matches('/') == full.trim_matches('/')))
+        });
     }
     let p = if Path::new(name).is_absolute() { PathBuf::from(name) } else { dir.join(name) };
     sh::is_cut(&p)
@@ -428,6 +435,33 @@ fn real_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     }
 }
 
+fn clip_copy_or_cut(h: HWND, paths: &[PathBuf], cut: bool) {
+    if paths.is_empty() {
+        return;
+    }
+    match zip_names(paths) {
+        Some((arc, names)) => match materialize(&arc, &names) {
+            Ok(real) => {
+                if sh::clip_set(h, &real, cut).is_ok() {
+                    if cut {
+                        PENDING_ZIP_CUT.set(Some((arc, names, real)));
+                    } else {
+                        PENDING_ZIP_CUT.set(None);
+                    }
+                    sync_cut_visuals();
+                }
+            }
+            Err(e) => warn(h, &e),
+        },
+        None => {
+            if sh::clip_set(h, paths, cut).is_ok() {
+                PENDING_ZIP_CUT.set(None);
+                sync_cut_visuals();
+            }
+        }
+    }
+}
+
 const NO_CONSOLE: u32 = 0x0800_0000;
 
 fn spawn_gui(cmd: &mut std::process::Command) {
@@ -445,7 +479,10 @@ unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
     };
     if is_dir && desk() { spawn_gui(std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p)); }
     else if is_dir { load(h, p) }
-    else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) && p.is_file() { load(h, p) }
+    else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) && p.is_file() {
+        if desk() { spawn_gui(std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p)); }
+        else { load(h, p) }
+    }
     else if let Some(exe) = tool("photoview").filter(|_| is_pic(&p)) { spawn_gui(std::process::Command::new(exe).arg(&p)); }
     else {
         let dir = p.parent().map(|d| w(&d.to_string_lossy()));
@@ -456,6 +493,7 @@ unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
 fn zip_menu(h: HWND, paths: &[PathBuf]) {
     let items = [
         ui::MenuItem::new(1, "Open", "\u{E8E5}"),
+        ui::MenuItem::new(4, "Cut", "\u{E8C6}").sep(),
         ui::MenuItem::new(2, "Copy", "\u{E8C8}"),
         ui::MenuItem::new(3, "Extract here", "\u{E8B7}").sep(),
     ];
@@ -466,10 +504,7 @@ fn zip_menu(h: HWND, paths: &[PathBuf]) {
             let is_dir = ST.with_borrow(|st| st.rows.iter().any(|r| r.dir && st.dir.join(&r.name) == *p));
             unsafe { activate(h, p.clone(), is_dir) };
         },
-        2 => match materialize(&arc, &names) {
-            Ok(v) => { let _ = sh::clip_set(h, &v, false); }
-            Err(e) => warn(h, &e),
-        },
+        2 | 4 => clip_copy_or_cut(h, paths, id == 4),
         3 => {
             let (Some(parent), Some(stem)) = (arc.parent(), arc.file_stem()) else { return };
             let out = jobs::free_name(parent, &stem.to_string_lossy(), true);
@@ -671,11 +706,7 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
             let joined = paths.iter().map(|p| format!("\"{}\"", p.to_string_lossy())).collect::<Vec<_>>().join("\r\n");
             copy_text(h, &joined);
         }
-        Some(c @ (5 | 6)) => {
-            if sh::clip_set(h, paths, c == 5).is_ok() {
-                sync_cut_visuals();
-            }
-        }
+        Some(c @ (5 | 6)) => clip_copy_or_cut(h, paths, c == 5),
         Some(7) => {
             let perm = unsafe { GetKeyState(0x10) < 0 };
             confirm_delete(h, dir, paths, perm);
@@ -3171,7 +3202,7 @@ unsafe fn handle_list_key(h: HWND, list: HWND, vk: u32) {
             }
             0x5D if !paths.is_empty() => item_menu(h, &dir, &paths),
             0x43 | 0x58 if ctrl && !paths.is_empty() => {
-                match real_paths(&paths) { Ok(p) => { if sh::clip_set(h, &p, vk == 0x58 && !in_zip()).is_ok() { sync_cut_visuals(); } } Err(e) => warn(h, &e) }
+                clip_copy_or_cut(h, &paths, vk == 0x58);
                 return;
             }
             0x41 if ctrl => {
@@ -3399,7 +3430,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     10..=14 => {
                         let (_list, dir, paths) = selected();
                         match wp {
-                            10 | 11 if !paths.is_empty() => match real_paths(&paths) { Ok(p) => { if sh::clip_set(h, &p, wp == 10 && !in_zip()).is_ok() { sync_cut_visuals(); } } Err(e) => warn(h, &e) },
+                            10 | 11 if !paths.is_empty() => clip_copy_or_cut(h, &paths, wp == 10),
                             12 => paste(h, &dir),
                             13 if !in_zip() => begin_rename(h),
                             14 if !paths.is_empty() && !in_zip() => {
@@ -3600,6 +3631,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_FILEOP_DONE => {
                 if wp == 1 {
+                    if let Some((arc, names, _)) = PENDING_ZIP_CUT.take() {
+                        let hw = h as isize;
+                        std::thread::spawn(move || {
+                            let _ = zipx::remove_entries(&arc, &names);
+                            PostMessageW(hw as HWND, WM_APP, 0, 0);
+                        });
+                    }
                     sh::clip_clear();
                     sync_cut_visuals();
                 }

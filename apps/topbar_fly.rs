@@ -1565,12 +1565,7 @@ pub fn toggle(k: Kind) {
             ValidateRect(hw, null());
         }
         SetWindowPos(hw, HWND_TOPMOST, x, fy, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
-        if crate::FULLSCREEN.load(Relaxed) {
-            SetForegroundWindow(hw);
-            SetFocus(hw);
-        } else {
-            force_fg(hw);
-        }
+        force_fg(hw);
         OPENING.set(false);
         if matches!(k, Kind::Wifi | Kind::Widgets | Kind::Quick) {
             SetTimer(hw, 1, 1000, None);
@@ -3038,7 +3033,14 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if OPENING.get() {
                 return 0;
             }
-            if now_ms().saturating_sub(T0.get()) < 150 {
+            if lp != 0 {
+                let mut act_pid = 0u32;
+                GetWindowThreadProcessId(lp as HWND, &mut act_pid);
+                if act_pid == std::process::id() {
+                    return 0;
+                }
+            }
+            if now_ms().saturating_sub(T0.get()) < 350 {
                 SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 force_fg(hw);
                 return 0;

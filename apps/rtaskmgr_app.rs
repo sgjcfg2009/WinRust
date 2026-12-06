@@ -1084,6 +1084,13 @@ impl App {
         match act {
             Act::EndTask => {
                 let ok = pids.iter().filter(|&&p| sys::kill_process(p)).count();
+                if ok > 0 {
+                    self.tick();
+                }
+                if ok < pids.len() && !self.data.borrow().is_admin && self.confirm("Administrator rights are required to end the selected process. Restart Task Manager as administrator?") {
+                    self.do_act(Act::RelaunchAdmin);
+                    return;
+                }
                 report("Ending", ok);
             }
             Act::EndTree => {
@@ -1092,6 +1099,13 @@ impl App {
                 drop(d);
                 let all = descendants(&parents, &pids);
                 let ok = all.iter().filter(|&&p| sys::kill_process(p)).count();
+                if ok > 0 {
+                    self.tick();
+                }
+                if ok < all.len() && !self.data.borrow().is_admin && self.confirm("Administrator rights are required to end some processes in this tree. Restart Task Manager as administrator?") {
+                    self.do_act(Act::RelaunchAdmin);
+                    return;
+                }
                 self.toast(&format!("Ended {ok} of {} (with children)", all.len()));
             }
             Act::Prio(c) => report("Priority", pids.iter().filter(|&&p| sys::set_priority(p, c)).count()),

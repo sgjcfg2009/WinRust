@@ -141,6 +141,7 @@ fn main() {
         }
         m
     });
+    winrust_common::proc::enable_debug_privilege();
     let ifeo = sys::taskmgr_args(&args);
     let fallback_args = ifeo.clone().unwrap_or_default();
     let panic_args = fallback_args.clone();

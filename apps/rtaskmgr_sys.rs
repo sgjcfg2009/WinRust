@@ -85,7 +85,12 @@ fn with_proc<T>(pid: u32, access: u32, f: impl FnOnce(HANDLE) -> T) -> Option<T>
 }
 
 pub fn kill_process(pid: u32) -> bool {
-    with_proc(pid, PROCESS_TERMINATE, |h| unsafe { TerminateProcess(h, 1) != 0 }).unwrap_or(false)
+    with_proc(pid, PROCESS_TERMINATE | 0x0010_0000, |h| unsafe {
+        TerminateProcess(h, 1) != 0 || winapi::um::synchapi::WaitForSingleObject(h, 0) == 0
+    })
+    .unwrap_or_else(|| {
+        with_proc(pid, PROCESS_TERMINATE, |h| unsafe { TerminateProcess(h, 1) != 0 }).unwrap_or(false)
+    })
 }
 
 pub fn set_priority(pid: u32, class: u32) -> bool {
